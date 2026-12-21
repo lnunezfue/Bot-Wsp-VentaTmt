@@ -55,6 +55,7 @@ config_mod.configurar_salida_utf8()
 import boleto_pdf  # noqa: E402
 import correo  # noqa: E402
 import validar_correo  # noqa: E402
+import pagos_culqi  # noqa: E402
 import pagos_niubiz  # noqa: E402
 import pagos_yupy  # noqa: E402
 import planos  # noqa: E402
@@ -75,6 +76,7 @@ from jelaf_http import (  # noqa: E402
 from vendedor_http import JelafAsientoNoDisponibleError, PoolCuentas, VendedorHttp  # noqa: E402
 from venta_jelaf import TARJETAS, DatosIncompletos, DatosPago, Facturacion, ruc_valido, tipo_doc_jelaf  # noqa: E402
 from limitador import Limitador, ip_cliente  # noqa: E402
+from pagos_culqi import ClienteCulqi, ErrorCulqi, ErrorCulqiNoCobro  # noqa: E402
 from pagos_niubiz import ClienteNiubiz, ErrorNiubiz  # noqa: E402
 from pagos_yupy import ClienteYupy, ErrorYupy, esquema_orden, evaluar_orden, medio_de_pago, pago_aprobado  # noqa: E402
 from paneles import atencion, consultas, registro, tiempo  # noqa: E402
@@ -95,6 +97,7 @@ ESPERA_MOSTRADOR_SEGUNDOS = 15    # cola corta cuando todos los workers están o
 CACHE_PRECIOS_SEGUNDOS = 120      # el precio de un turno no cambia mientras el cliente elige
 MARGEN_CHECKOUT_SEGUNDOS = 120    # el reaper espera esto de más tras vencer el checkout de Yupy
 RESCATE_NIUBIZ_SEGUNDOS = 90      # si el navegador no vuelve a /confirmar tras un cargo con tarjeta
+PREFIJO_CULQI = "CULQI-"          # referencia de un cobro de Culqi en la tabla pago
 PREFIJO_NIUBIZ = "NIUBIZ-"        # referencia de un cobro de Niubiz en la tabla pago
 # Tope de asientos por compra, igual al de la pantalla: sin él, una sola
 # persona podía apartar un bus entero en JELAF (probado con navegador: 13).
@@ -110,6 +113,9 @@ niubiz = ClienteNiubiz(CONFIG.niubiz_base_url, CONFIG.niubiz_merchant_id,
 # Una autorización de Niubiz a la vez: es el paso que COBRA, y un doble envío
 # del formulario no debe autorizar dos veces el mismo pedido.
 _lock_niubiz = asyncio.Lock()
+culqi = ClienteCulqi(CONFIG.culqi_base_url, CONFIG.culqi_public_key, CONFIG.culqi_secret_key)
+# Un cobro de Culqi a la vez: /culqi/cobrar es el paso que COBRA (un doble clic no cobra dos veces).
+_lock_culqi = asyncio.Lock()
 _reaper_task: asyncio.Task | None = None
 _logins_task: asyncio.Task | None = None
 # Entre un login y otro al arrancar: JELAF falla con logins muy seguidos (docs/setup-local.md).
@@ -146,6 +152,7 @@ _limite_cliente_ip = Limitador(maximo=30, ventana_segundos=600)
 _limite_cliente_venta = Limitador(maximo=15, ventana_segundos=600)
 _limite_pdf = Limitador(maximo=30, ventana_segundos=60)
 _limite_niubiz = Limitador(maximo=20, ventana_segundos=600)
+_limite_culqi = Limitador(maximo=20, ventana_segundos=600)
 
 
 # ==========================================
@@ -280,6 +287,8 @@ async def _conciliar_venta(booking_id: str) -> bool:
         return False
     if pago.get("proveedor") == "niubiz":
         medio = "NIUBIZ"
+    elif pago.get("proveedor") == "culqi":
+        medio = "CULQI"
     else:
         medio = "YUPY_QR" if yupy.api == "checkouts" else "YUPY"
     log.info("Conciliador: %s cobró la venta %s y el navegador no la confirmó; se emite.",
@@ -465,7 +474,7 @@ async def _soltada_con_cobro_abierto(booking_id: str, motivo: str, pago: dict) -
                                   detalle={"motivo": motivo})
         return
     proveedor = pago.get("proveedor") or "yupy"
-    nombre = "Niubiz" if proveedor == "niubiz" else "Yupy"
+    nombre = {"niubiz": "Niubiz", "culqi": "Culqi"}.get(proveedor, "Yupy")
     monto = (Decimal(pago["monto_centimos"]) / 100).quantize(Decimal("0.01"))
     asientos = json.loads(pago.get("asientos") or "[]")
     contexto = {"proveedor": proveedor, "pedido": pago.get("pedido"),
@@ -500,6 +509,15 @@ async def _soltada_con_cobro_abierto(booking_id: str, motivo: str, pago: dict) -
             "sesion_liberada",
             f"Se liberó la venta: {motivo}. Tenía un cobro de Yupy abierto (pedido {pago.get('pedido')}); "
             f"Yupy confirma que no se pagó ({motivo_pago}).",
+            booking_id=booking_id, telefono=sesion.get("telefono"), contexto=contexto)
+        return
+    if proveedor == "culqi" and se_sabe:
+        # El cargo lo hace este servidor: si no hay cargo aprobado guardado y nadie dejó una alerta
+        # de «sin respuesta» (ya sería crítica), el cliente solo abrió el formulario.
+        registro.registrar_incidencia(
+            "sesion_liberada",
+            f"Se liberó la venta: {motivo}. Tenía un cobro de Culqi abierto (pedido {pago.get('pedido')}) "
+            f"sin ningún cargo aprobado ({motivo_pago}).",
             booking_id=booking_id, telefono=sesion.get("telefono"), contexto=contexto)
         return
     # 19 de 21 críticas revisadas el 01/11 eran clientes que solo abrieron el formulario.
@@ -582,6 +600,10 @@ async def lifespan(app: FastAPI):
              "activo" if yupy.configurado else "INACTIVO (faltan YUPY_*)",
              f"activo ({CONFIG.niubiz_base_url})" if niubiz.configurado
              else "INACTIVO (faltan NIUBIZ_MERCHANT_ID/NIUBIZ_USUARIO/NIUBIZ_PASSWORD)")
+    log.info("Culqi: %s.", f"activo ({CONFIG.culqi_public_key[:8]}…)" if culqi.configurado
+             else "INACTIVO (faltan CULQI_PUBLIC_KEY/CULQI_SECRET_KEY)")
+    if CONFIG.pasarelas_desactivadas:
+        log.info("Pasarelas desactivadas por .env: %s.", ", ".join(CONFIG.pasarelas_desactivadas))
     log.info("Boletos por correo: %s.", f"activo (desde {CONFIG.correo_remitente})" if _config_correo().configurado
              else "INACTIVO (faltan SMTP_HOST/SMTP_USUARIO/SMTP_PASSWORD)")
     log.info("Copia oculta de cada correo de boletos a: %s.",
@@ -686,7 +708,7 @@ app.include_router(router_masivo)
 # Lo que el panel de Administración necesita saber de la venta, sin importar
 # este módulo desde paneles/ (dependencia circular).
 configurar_admin(
-    pasarelas_configuradas=lambda: {"yupy": yupy.configurado, "niubiz": niubiz.configurado},
+    pasarelas_configuradas=lambda: {"yupy": yupy.configurado, "niubiz": niubiz.configurado, "culqi": culqi.configurado},
     ciudades_jelaf=lambda: set(CIUDADES_CODIGOS),
     compra_whatsapp_env=lambda: CONFIG.compra_whatsapp_activa,
 )
@@ -1173,9 +1195,19 @@ def _buscar_pago(pago: dict, monto: Decimal) -> tuple[str | None, str | None, bo
             if problema is None:
                 return pago["yupy_transaction_id"], None, True, {"_niubiz": resumen}
             motivo, cobrado = problema, pagos_niubiz.autorizada(respuesta)
+    # Culqi: igual, la prueba es el cargo que hizo NUESTRO servidor (pago.autorizacion).
+    if pago.get("proveedor") == "culqi":
+        motivo = "Culqi todavía no cobró"
+        resumen = json.loads(pago.get("autorizacion") or "null")
+        if isinstance(resumen, dict):
+            respuesta = pagos_culqi.reconstruir(resumen)
+            problema = pagos_culqi.evaluar_cargo(respuesta, pago["pedido"], monto)
+            if problema is None:
+                return pago["yupy_transaction_id"], None, True, {"_culqi": resumen}
+            motivo, cobrado = problema, pagos_culqi.cargo_aprobado(respuesta)
     tokens = json.loads(pago.get("checkout_tokens") or "{}")
     for tx in _transacciones(pago):
-        if tx.startswith(PREFIJO_NIUBIZ):
+        if tx.startswith((PREFIJO_NIUBIZ, PREFIJO_CULQI)):
             continue
         orden = yupy.consultar_orden(tx, checkout_token=tokens.get(tx), monto_creado=monto)
         problema = evaluar_orden(orden, monto)
@@ -1194,7 +1226,10 @@ def _datos_pago_jelaf(orden: dict | None, tx: str) -> DatosPago:
     últimos dígitos de la transacción de Yupy (así la venta se puede cruzar con
     el cobro).
     """
-    if orden and "_niubiz" in orden:
+    if orden and "_culqi" in orden:
+        # Tarjeta (o Yape) por Culqi: marca y 4 últimos dígitos del cargo.
+        medio, ultimos4 = pagos_culqi.medio_tarjeta(orden["_culqi"])
+    elif orden and "_niubiz" in orden:
         # Tarjeta por Niubiz: marca y 4 últimos dígitos de la autorización.
         medio, ultimos4 = pagos_niubiz.medio_tarjeta(orden["_niubiz"])
     else:
@@ -1943,10 +1978,10 @@ async def v2_monto(req: PeticionV2BookingId):
 def _pasarelas_apagadas() -> set[str]:
     """Medios de pago apagados desde el panel. Si la base falla, ninguno (regla 5)."""
     try:
-        return set(consultas.pasarelas_apagadas())
+        return set(consultas.pasarelas_apagadas()) | set(CONFIG.pasarelas_desactivadas)
     except Exception as e:
         log.warning("No se pudo leer las pasarelas apagadas del panel (quedan como en el .env): %s", type(e).__name__)
-        return set()
+        return set(CONFIG.pasarelas_desactivadas)
 
 
 def _medios_pago(booking_id: str) -> dict:
@@ -1966,7 +2001,8 @@ def _medios_pago(booking_id: str) -> dict:
         if previo and previo["estado"] == "pendiente":
             apagadas.discard(previo.get("proveedor") or "yupy")
     return {"yupy": yupy.configurado and "yupy" not in apagadas,
-            "niubiz": niubiz.configurado and "niubiz" not in apagadas}
+            "niubiz": niubiz.configurado and "niubiz" not in apagadas,
+            "culqi": culqi.configurado and "culqi" not in apagadas}
 
 
 async def _cobro_previo_pagado(booking_id: str) -> dict | None:
@@ -2367,6 +2403,160 @@ async def v2_niubiz_resultado(req: PeticionV2BookingId, request: Request):
         cantidad = 0
     datos["descripcion_pasaje"] = _descripcion_pasaje(_sesion_de_booking(req.booking_id), cantidad)
     return {"status": "success", **datos}
+
+
+# ==========================================
+# 💳 CULQI (tarjeta y Yape con Culqi Checkout)
+# ==========================================
+class PeticionV2CulqiCobrar(PeticionV2BookingId):
+    """
+    Lo que manda el navegador tras pagar en Culqi Checkout: el TOKEN (tkn_/ype_/crd_) y el
+    número de pedido de este intento. El monto, la moneda y el correo NO vienen de aquí.
+    """
+    pedido: Annotated[str, StringConstraints(pattern=r"^\d{6,12}$")]
+    token: Annotated[str, StringConstraints(max_length=100)]
+
+
+@app.post("/api/v2/venta/culqi/sesion")
+async def v2_culqi_sesion(req: PeticionV2BookingId, request: Request):
+    """
+    Prepara el pago con Culqi por el monto que calcula el servidor. Devuelve lo que
+    Culqi Checkout necesita (llave PÚBLICA, monto en céntimos, pedido); el cargo recién
+    ocurre en /culqi/cobrar y lo hace este servidor.
+    """
+    if not culqi.configurado:
+        raise HTTPException(status_code=503, detail="El pago con tarjeta no está disponible en este momento.")
+    pool = _pool_o_error()
+    w = _worker_de_booking(pool, req.booking_id)
+
+    ya_pagado = await _cobro_previo_pagado(req.booking_id)
+    if ya_pagado:
+        return ya_pagado
+    # Apagada (panel o .env): no se abren cobros nuevos; el que ya escribió su tarjeta termina el suyo.
+    if "culqi" in _pasarelas_apagadas():
+        raise HTTPException(status_code=503, detail="El pago con tarjeta no está disponible en este momento.")
+
+    asientos, monto, _ = await _preparar_cobro(w, req.booking_id, CONFIG.culqi_sesion_segundos)
+    pedido = str(10**11 + secrets.randbelow(9 * 10**11))      # 12 dígitos, distinto en cada intento
+    referencia = f"{PREFIJO_CULQI}{pedido}"
+    if registro.guardar_pago(req.booking_id, referencia, pedido, int(monto * 100), list(asientos.keys()),
+                             proveedor="culqi") is not True:
+        w.pago_pendiente_hasta = 0.0
+        raise HTTPException(status_code=503, detail="No pudimos preparar tu pago. Inténtalo de nuevo en unos segundos.")
+
+    registro.registrar_evento("pago_iniciado", booking_id=req.booking_id,
+                              detalle={"monto": float(monto), "pedido": pedido, "medio": "culqi"})
+    return {
+        "status": "success",
+        "public_key": culqi.public_key,
+        "pedido": pedido,
+        "referencia_pago": referencia,
+        "monto_total": float(monto),
+        "monto_centimos": pagos_culqi.a_centimos(monto),
+        "moneda": pagos_culqi.MONEDA,
+        "checkout_js": pagos_culqi.SCRIPT_CHECKOUT,
+        "comercio": pagos_culqi.NOMBRE_COMERCIO,
+        "descripcion": f"Pasajes TMT {pedido}"[:pagos_culqi.MAX_DESCRIPCION],
+    }
+
+
+def _respuesta_culqi(estado: str, mensaje: str | None = None) -> dict:
+    """estado: ok | denegado | vencido | error. El detalle técnico queda en paneles, no aquí."""
+    cuerpo = {"status": "success" if estado == "ok" else "error", "estado": estado}
+    if mensaje:
+        cuerpo["mensaje"] = mensaje
+    return cuerpo
+
+
+@app.post("/api/v2/venta/culqi/cobrar")
+async def v2_culqi_cobrar(req: PeticionV2CulqiCobrar, request: Request):
+    """
+    Hace el CARGO en Culqi con el token que dio el checkout, una sola vez por pedido y
+    con el monto guardado en `pago`: nunca con lo que mande el navegador. Responde
+    {estado: ok|denegado|vencido|error}; con `ok`, pago.html llama a /confirmar como con
+    las otras pasarelas (que vuelve a verificar el cargo guardado antes de emitir).
+    """
+    _limite_culqi.exigir(ip_cliente(request))
+    if not culqi.configurado:
+        raise HTTPException(status_code=503, detail="El pago con tarjeta no está disponible en este momento.")
+    if not pagos_culqi.token_valido(req.token):
+        raise HTTPException(status_code=422, detail="No pudimos leer los datos del pago. Inténtalo de nuevo.")
+    booking_id, pedido = req.booking_id, req.pedido
+    referencia = f"{PREFIJO_CULQI}{pedido}"
+
+    async with _lock_culqi:
+        pago = consultas.pago_de_booking(booking_id)
+        if (not pago or pago.get("proveedor") != "culqi" or pago["yupy_transaction_id"] != referencia
+                or pago["estado"] != "pendiente"):
+            # Pedido vencido o reemplazado por otro intento: NO se cobra, el token queda sin usar.
+            log.warning("culqi/cobrar %s, pedido %s: el pedido ya no es el vigente.", privacidad.booking(booking_id), pedido)
+            return _respuesta_culqi("vencido")
+        if pago.get("autorizacion"):
+            # Doble envío: se responde lo mismo que la primera vez, sin cobrar de nuevo.
+            previa = pagos_culqi.reconstruir(json.loads(pago["autorizacion"]))
+            return _respuesta_culqi("ok" if pagos_culqi.cargo_aprobado(previa) else "denegado")
+        w = pool_jelaf.worker_de(booking_id) if pool_jelaf else None
+        if w is None:
+            # La venta ya se soltó (asientos liberados): cobrar ahora sería cobrar un boleto sin asiento.
+            log.warning("culqi/cobrar %s: la venta ya no está activa; no se cobra.", privacidad.booking(booking_id))
+            return _respuesta_culqi("vencido")
+
+        monto = (Decimal(pago["monto_centimos"]) / 100).quantize(Decimal("0.01"))
+        sesion = _sesion_de_booking(booking_id)
+        correo = w.correo or CONFIG.correo_remitente
+        if not correo:
+            raise HTTPException(status_code=409, detail="Escribe tu correo para recibir tus boletos.")
+        try:
+            cargo = await asyncio.to_thread(culqi.crear_cargo, req.token, monto, pedido, correo,
+                                            f"Pasajes TMT {pedido}", booking_id)
+        except ErrorCulqiNoCobro as e:
+            # Seguro que no se cobró (llave, límite): el cliente puede reintentar con el mismo pedido.
+            log.error("Culqi: no aceptó el cobro del pedido %s (%s): %s", pedido, privacidad.booking(booking_id), e)
+            registro.registrar_incidencia("pago_rechazado", f"Culqi no aceptó la petición de cobro: {e}",
+                                          booking_id=booking_id, contexto={"referencia_pago": referencia})
+            return _respuesta_culqi("error")
+        except ErrorCulqi as e:
+            # No sabemos si cobró: queda para conciliar en el CulqiPanel.
+            log.error("Culqi: sin respuesta al cobrar el pedido %s (%s): %s", pedido, privacidad.booking(booking_id), e)
+            registro.registrar_incidencia(
+                "por_conciliar", f"Culqi no respondió al cobrar el pedido {pedido}: {e}. "
+                "Revisar en el CulqiPanel (Ventas) si se cobró.",
+                booking_id=booking_id, telefono=sesion.get("telefono"), severidad="critica",
+                contexto={"referencia_pago": referencia, "monto": float(monto)},
+            )
+            return _respuesta_culqi("error")
+
+        resumen = pagos_culqi.resumen_cargo(cargo)
+        guardado = registro.guardar_autorizacion(booking_id, referencia, resumen, "culqi")
+        problema = pagos_culqi.evaluar_cargo(cargo, pedido, monto)
+
+    if problema is None:
+        if guardado is not True:
+            registro.registrar_incidencia(
+                "cobrado_sin_emitir", f"Culqi cobró el pedido {pedido} pero no se pudo guardar el cargo.",
+                booking_id=booking_id, telefono=sesion.get("telefono"), severidad="critica",
+                contexto={"referencia_pago": referencia, "autorizacion": resumen},
+            )
+        w.tocar_actividad()
+        w.pago_pendiente_hasta = max(w.pago_pendiente_hasta, time.monotonic() + 5 * 60)
+        registro.registrar_evento("pago_confirmado", booking_id=booking_id,
+                                  detalle={"medio": "culqi", "pedido": pedido})
+        _en_segundo_plano(_rescatar_emision(booking_id, "CULQI"))
+        return _respuesta_culqi("ok")
+
+    # Solo estado y códigos de Culqi (`problema`); nunca datos de la tarjeta.
+    log.warning("Culqi: pedido %s (%s) no aprobado: %s", pedido, privacidad.booking(booking_id), problema)
+    if pagos_culqi.cargo_aprobado(cargo):
+        # Cobró, pero no lo que correspondía: no se emite y se revisa a mano.
+        registro.registrar_incidencia("pago_no_verificado", f"Culqi: {problema}.", booking_id=booking_id,
+                                      telefono=sesion.get("telefono"), severidad="critica",
+                                      contexto={"referencia_pago": referencia, "autorizacion": resumen})
+        return _respuesta_culqi("denegado")
+    registro.registrar_incidencia("pago_rechazado", f"Culqi rechazó el pago: {problema}.",
+                                  booking_id=booking_id, contexto={"referencia_pago": referencia})
+    # user_message lo escribe Culqi para el cliente («Tarjeta sin fondos»…); se recorta y sin números largos.
+    mensaje = re.sub(r"\d{6,}", "…", str(cargo.get("user_message") or ""))[:160] or None
+    return _respuesta_culqi("denegado", mensaje)
 
 
 _MOTIVOS_AVISO_NIUBIZ = {

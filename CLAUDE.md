@@ -28,6 +28,7 @@ el código, los comentarios y los docs están en **español**. Mantenerlo así.
 | `jelaf_http.py` | Todo el HTTP con JELAF: login por HTTP (cookie de sesión + datos del cajero), lectura y escritura (`bloquear_asiento`, `liberar_arreglo`, `grabar_pasajeros`, `grabar_venta`). `ErrorJelafRechazo` = JELAF dijo que no (no se hizo). |
 | `venta_jelaf.py` | Funciones **puras** que arman los cuerpos de bloqueo, pasajero y venta, y leen la respuesta. `POR_VALIDAR`: valores fijos aún no confirmados. |
 | `vendedor_http.py` | `VentaHttp` (una venta: asientos con su id de bloqueo, pasajeros, emisión), `VendedorHttp` (las ventas de UNA cuenta: capacidad, reaper, keepalive, modo simulación) y `PoolCuentas` (varias cuentas; cada venta atada a la suya; emisión de a una entre todas). |
+| `pagos_culqi.py` | Culqi (tarjeta y Yape): cliente `ClienteCulqi`, `evaluar_cargo` (monto, moneda y pedido), resumen sin tarjeta. El cargo lo hace el servidor con el token del navegador. Reemplaza a Yupy/Niubiz, que se desactivan con `PASARELAS_DESACTIVADAS`, no se borran. |
 | `pagos_yupy.py`, `pagos_niubiz.py`, `whatsapp.py`, `planos.py`, `boleto_pdf.py`, `limitador.py`, `privacidad.py` | Yupy (+ `evaluar_orden`, `medio_de_pago` pendiente, modo `YUPY_API`), Niubiz (tarjeta: autorización hecha por el servidor), enlace firmado, webhook (un solo mensaje, una vez al día por número), planos, PDF, límite de peticiones, enmascarado de PII. |
 | `frontend/config.js` | URL del backend y `esc()` para la mini-webapp. |
 | `tests/` | pytest con dobles (`conftest.py`: `JelafHttpFalso` con estado, `YupyFalso`), `servidor_con_dobles.py` y `servidor_estatico.py`. |
@@ -123,7 +124,7 @@ python -m pyflakes *.py paneles/ tests/
 ## Variables de entorno
 
 `ENTORNO`, `HOST`, `PORT`, `CORS_ORIGENES`, `JELAF_USUARIO`/`JELAF_PASSWORD`,
-`JELAF_USUARIO_1…`/`JELAF_PASSWORD_1…` (la `JELAF_USUARIO` sin número queda de reserva, última en usarse), `VENTA_MODO` (`simulacion`|`real`), `VENTAS_POR_CUENTA` (1), `JELAF_TARJETA_DEFECTO`, `YUPY_API`, `NIUBIZ_*`, `URL_TERMINOS`
+`JELAF_USUARIO_1…`/`JELAF_PASSWORD_1…` (la `JELAF_USUARIO` sin número queda de reserva, última en usarse), `VENTA_MODO` (`simulacion`|`real`), `VENTAS_POR_CUENTA` (1), `JELAF_TARJETA_DEFECTO`, `YUPY_API`, `NIUBIZ_*`, `CULQI_*`, `PASARELAS_DESACTIVADAS`, `URL_TERMINOS`
 (`visa`), `YUPY_*`, `WHATSAPP_TOKEN`, `PHONE_NUMBER_ID`, `META_VERIFY_TOKEN`, `META_APP_SECRET`,
 `URL_FRONTEND`, `ENLACE_SECRETO`, `EXIGIR_CONTACTO`, `PANELES_*`, `META_PLANTILLA_*`,
 `DURACION_MAXIMA_SELECCION_SEGUNDOS`. Tabla completa en `docs/setup-local.md`. Ya no existen

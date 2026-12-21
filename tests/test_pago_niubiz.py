@@ -279,7 +279,7 @@ def test_sin_niubiz_configurado_no_se_ofrece_tarjeta(entorno_venta, cliente):
         return s, m
     s, m = correr(escenario())
     assert s.status_code == 503
-    assert m.json()["medios_pago"] == {"yupy": True, "niubiz": False}
+    assert m.json()["medios_pago"] == {"yupy": True, "niubiz": False, "culqi": False}
 
 
 def test_tras_pagar_con_tarjeta_no_se_abre_otro_cobro_con_yupy(entorno_venta, cliente):

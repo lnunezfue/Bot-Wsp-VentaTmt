@@ -230,9 +230,10 @@ def ventas_por_dia(desde: str, hasta: str) -> list[dict]:
 # ('yupy' | 'niubiz'; NULL = yupy, ver esquema.sql). Una venta sin fila en pago
 # (antigua o de prueba) se reconoce por su referencia ("NIUBIZ-<pedido>" es de
 # Niubiz); si tampoco hay referencia, queda como 'sin_dato'. Solo lectura.
-PASARELAS = ("yupy", "niubiz")
+PASARELAS = ("yupy", "niubiz", "culqi")
 _PASARELA_SQL = """CASE WHEN p.booking_id IS NOT NULL THEN COALESCE(p.proveedor, 'yupy')
                         WHEN v.referencia_pago LIKE 'NIUBIZ-%' THEN 'niubiz'
+                        WHEN v.referencia_pago LIKE 'CULQI-%' THEN 'culqi'
                         WHEN v.referencia_pago IS NOT NULL THEN 'yupy'
                         ELSE 'sin_dato' END"""
 

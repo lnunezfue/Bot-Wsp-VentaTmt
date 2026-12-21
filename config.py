@@ -119,6 +119,16 @@ class Config:
     niubiz_checkout_js: str = ""
     niubiz_sesion_segundos: int = 900
 
+    # Culqi (tarjeta y Yape con Culqi Checkout). Opcional: sin las dos llaves no se
+    # ofrece. pk_ va al navegador; sk_ SOLO en el .env del servidor (S6).
+    culqi_public_key: str = ""
+    culqi_secret_key: str = field(default="", repr=False)
+    culqi_base_url: str = "https://api.culqi.com/v2"
+    culqi_sesion_segundos: int = 900
+    # Pasarelas que el servidor no ofrece aunque estén configuradas (p. ej. "yupy,niubiz"
+    # cuando Culqi las reemplaza). Reversible: quitar la variable las vuelve a ofrecer.
+    pasarelas_desactivadas: tuple[str, ...] = ()
+
     # Términos y condiciones que el cliente acepta por WhatsApp antes de comprar.
     url_terminos: str = ""
 
@@ -354,6 +364,26 @@ def cargar(exigir_jelaf: bool = True) -> Config:
             avisos.append("NIUBIZ_MERCHANT_ID sin NIUBIZ_USUARIO/NIUBIZ_PASSWORD: no se ofrecerá pago con tarjeta.")
     if prod and niubiz_merchant and ("sandbox" in niubiz_base or "qas" in niubiz_js):
         avisos.append("ENTORNO=produccion pero Niubiz apunta a sandbox.")
+    # Culqi es opcional; las dos llaves van juntas y del mismo ambiente (test o live).
+    culqi_pk = _texto("CULQI_PUBLIC_KEY")
+    culqi_sk = _texto("CULQI_SECRET_KEY")
+    if bool(culqi_pk) != bool(culqi_sk):
+        if prod:
+            faltan.extend(["CULQI_PUBLIC_KEY", "CULQI_SECRET_KEY"])
+        else:
+            avisos.append("Falta CULQI_PUBLIC_KEY o CULQI_SECRET_KEY: no se ofrecerá pago con Culqi.")
+            culqi_pk = culqi_sk = ""
+    if culqi_pk and (not culqi_pk.startswith("pk_") or not culqi_sk.startswith("sk_")):
+        raise ConfiguracionInvalida("CULQI_PUBLIC_KEY debe empezar con pk_ y CULQI_SECRET_KEY con sk_.")
+    if culqi_pk and culqi_pk.startswith("pk_test_") != culqi_sk.startswith("sk_test_"):
+        raise ConfiguracionInvalida("Las llaves de Culqi son de ambientes distintos (test y live).")
+    if prod and culqi_pk.startswith("pk_test_"):
+        avisos.append("ENTORNO=produccion pero Culqi usa llaves de PRUEBA (pk_test_).")
+    if modo == "simulacion" and culqi_pk.startswith("pk_live_"):
+        avisos.append("VENTA_MODO=simulacion con Culqi de PRODUCCIÓN: se cobraría sin emitir el boleto.")
+    desactivadas = tuple(m for m in (x.lower() for x in _lista("PASARELAS_DESACTIVADAS", []))
+                         if m in ("yupy", "niubiz", "culqi"))
+
     # En simulación no se emite en JELAF, pero las pasarelas SÍ cobran: con
     # credenciales de producción el cliente pagaría un boleto que no existe.
     if modo == "simulacion":
@@ -415,6 +445,11 @@ def cargar(exigir_jelaf: bool = True) -> Config:
         niubiz_password=niubiz_password,
         niubiz_checkout_js=niubiz_js,
         niubiz_sesion_segundos=_entero("NIUBIZ_SESION_SEGUNDOS", 900),
+        culqi_public_key=culqi_pk,
+        culqi_secret_key=culqi_sk,
+        culqi_base_url=(_texto("CULQI_BASE_URL") or "https://api.culqi.com/v2").rstrip("/"),
+        culqi_sesion_segundos=_entero("CULQI_SESION_SEGUNDOS", 900),
+        pasarelas_desactivadas=desactivadas,
         # /terminos daba 404 (comprobado 2026-10-12); la página completa es terminos-pasajes.html.
         url_terminos=_texto("URL_TERMINOS") or "https://transportesmoquegua.com/terminos-pasajes.html",
         compra_whatsapp_activa=_bool("COMPRA_WHATSAPP_ACTIVA", True),

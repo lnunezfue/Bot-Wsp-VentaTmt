@@ -102,6 +102,12 @@
                         <span class="text-sm font-bold text-white">Tarjeta</span>
                     </div>
                 </label>
+                <label id="opcion-culqi" class="flex-1 relative cursor-pointer hidden">
+                    <input type="radio" name="pay_method" value="culqi" class="peer sr-only">
+                    <div class="p-3 border border-gray-700 rounded-xl text-center peer-checked:border-vibe-green peer-checked:bg-vibe-card peer-focus-visible:ring-2 peer-focus-visible:ring-vibe-green transition-colors">
+                        <span class="text-sm font-bold text-white">Tarjeta o Yape</span>
+                    </div>
+                </label>
             </div>
         </div>
 
@@ -117,6 +123,22 @@
             </button>
             <!-- Checkout incrustado (API payment_orders) -->
             <div id="yupy-payment" class="w-full flex-grow min-h-0 mt-4"></div>
+        </div>
+
+        <!-- Culqi: tarjeta o Yape. El formulario lo abre Culqi Checkout (ventana de Culqi); el cargo lo hace el servidor. -->
+        <div id="container-culqi" class="w-full hidden flex-col items-center">
+            <div class="flex items-center gap-2 mb-6">
+                <div class="w-8 h-8 rounded bg-vibe-green flex items-center justify-center font-black text-[#0b141b] text-xs">C</div>
+                <h3 class="font-bold text-lg text-gray-300">Paga con tarjeta o Yape</h3>
+            </div>
+            <button id="btn-pre-culqi" type="button" class="bg-vibe-green text-[#0b141b] font-bold py-4 px-8 rounded-xl shadow-[0_4px_15px_rgba(37,211,102,0.15)] active:scale-95 transition-all w-full flex items-center justify-center gap-3 disabled:opacity-60">
+                <span id="btn-text-culqi" class="text-lg">Pagar S/ <span class="btn-monto">0.00</span></span>
+                <div id="btn-spinner-culqi" class="loader hidden"></div>
+            </button>
+            <p class="mt-4 text-xs text-gray-400 text-center leading-relaxed">
+                Si pagas con <b class="text-gray-200">Yape</b>, ten a la mano el código de aprobación de tu app.
+                Al terminar, <b class="text-gray-200">espera la confirmación en esta pantalla</b>. Si ya pagaste, no vuelvas a pagar.
+            </p>
         </div>
 
         <!-- Niubiz -->
@@ -258,7 +280,7 @@
     }
 
     function mostrarErrorPasarela() {
-      ['selector-medio', 'container-yupy', 'container-niubiz'].forEach(id => {
+      ['selector-medio', 'container-yupy', 'container-niubiz', 'container-culqi'].forEach(id => {
         const el = document.getElementById(id);
         el.classList.add('hidden'); el.classList.remove('flex');
       });
@@ -292,12 +314,13 @@
     }
 
     // --- Selector de medio ------------------------------------------------
+    const CONTENEDORES_PAGO = { yupy: 'container-yupy', niubiz: 'container-niubiz', culqi: 'container-culqi' };
     function elegirMedio(valor) {
-      const yupy = valor === 'yupy';
-      const cy = document.getElementById('container-yupy');
-      const cn = document.getElementById('container-niubiz');
-      cy.classList.toggle('hidden', !yupy); cy.classList.toggle('flex', yupy);
-      cn.classList.toggle('hidden', yupy); cn.classList.toggle('flex', !yupy);
+      for (const [medio, id] of Object.entries(CONTENEDORES_PAGO)) {
+        const el = document.getElementById(id);
+        const activo = medio === valor;
+        el.classList.toggle('hidden', !activo); el.classList.toggle('flex', activo);
+      }
       const radio = document.querySelector(`input[name="pay_method"][value="${valor}"]`);
       if (radio) radio.checked = true;
     }
@@ -310,12 +333,15 @@
       try {
         const datos = await postJson('/api/v2/venta/monto', { booking_id: booking.bookingId });
         mostrarMonto(datos.monto_total);
-        const medios = datos.medios_pago || { yupy: true, niubiz: false };
-        document.getElementById('opcion-yupy').classList.toggle('hidden', !medios.yupy);
-        document.getElementById('opcion-niubiz').classList.toggle('hidden', !medios.niubiz);
-        if (!medios.yupy && !medios.niubiz) return mostrarErrorPasarela();
-        if (!medios.yupy || !medios.niubiz) document.getElementById('selector-medio').classList.add('hidden');
-        elegirMedio(medios.yupy ? 'yupy' : 'niubiz');
+        const medios = datos.medios_pago || { yupy: true, niubiz: false, culqi: false };
+        const activos = Object.keys(CONTENEDORES_PAGO).filter(m => medios[m]);
+        for (const m of Object.keys(CONTENEDORES_PAGO)) {
+          document.getElementById(`opcion-${m}`).classList.toggle('hidden', !medios[m]);
+        }
+        if (!activos.length) return mostrarErrorPasarela();
+        if (activos.length === 1) document.getElementById('selector-medio').classList.add('hidden');
+        // Culqi (tarjeta y Yape) es la opción principal cuando está disponible.
+        elegirMedio(medios.culqi ? 'culqi' : activos[0]);
       } catch (err) {
         if (err.status === 403) return compraExpirada();
         avisar(err.message);
@@ -429,6 +455,76 @@
       } finally {
         btn.disabled = false; spinner.classList.add('hidden');
         texto.textContent = 'Ingresar Tarjeta';
+      }
+    });
+
+    // --- Culqi (tarjeta y Yape) ----------------------------------------------
+    // Culqi Checkout se abre con la llave PÚBLICA y el monto que da el servidor; al pagar entrega un
+    // token. El token no cobra nada: lo manda a /culqi/cobrar y el SERVIDOR hace el cargo con SU monto.
+    const MENSAJES_CULQI = {
+      denegado: 'No se pudo realizar el pago. Puedes intentar con otra tarjeta o con Yape.',
+      vencido: 'El tiempo para pagar venció. Vuelve a pulsar «Pagar».',
+      error: 'No pudimos procesar el pago. Si se realizó un cargo, nuestro equipo lo revisará; no vuelvas a pagar sin antes escribirnos.'
+    };
+    async function cobrarCulqi(data, token) {
+      mostrarProgreso(true);
+      paso(1, 'activo', 'Procesando tu pago...');
+      let r;
+      try {
+        r = await postJson('/api/v2/venta/culqi/cobrar', { booking_id: booking.bookingId, pedido: data.pedido, token });
+      } catch (err) {
+        mostrarProgreso(false);
+        if (err.status === 403) return compraExpirada();
+        // Sin respuesta: el cargo pudo hacerse. Se conserva el pago en curso para preguntar antes de volver a cobrar.
+        return avisar(err.status ? err.message : MENSAJES_CULQI.error);
+      }
+      if (r.estado === 'ok') return emitirBoletos(data.referencia_pago, 'CULQI');
+      mostrarProgreso(false);
+      if (r.estado === 'denegado' || r.estado === 'vencido') window.TMT.pagoEnCurso.borrar(booking.bookingId);
+      avisar(r.mensaje || MENSAJES_CULQI[r.estado] || MENSAJES_CULQI.error);
+    }
+    function abrirCulqi(data) {
+      const metodos = { tarjeta: true, yape: true, billetera: false, bancaMovil: false, agente: false, cuotealo: false };
+      const checkout = new CulqiCheckout(data.public_key, {
+        settings: { title: data.comercio, currency: data.moneda, amount: data.monto_centimos },
+        client: {},
+        options: { lang: 'auto', installments: false, modal: true, paymentMethods: metodos, paymentMethodsSort: Object.keys(metodos) },
+        appearance: { theme: 'default', hiddenCulqiLogo: false, hiddenBannerContent: false, hiddenToolBarAmount: false,
+                      menuType: 'sidebar', buttonCardPayText: 'Pagar' }
+      });
+      checkout.culqi = function () {
+        if (checkout.token) {
+          const token = checkout.token.id;
+          try { checkout.close(); } catch (e) {}
+          cobrarCulqi(data, token);
+        } else if (checkout.error) {
+          avisar(typeof checkout.error.user_message === 'string' ? checkout.error.user_message : MENSAJES_CULQI.denegado);
+        }
+      };
+      checkout.open();
+    }
+    document.getElementById('btn-pre-culqi').addEventListener('click', async function () {
+      const btn = this;
+      const texto = document.getElementById('btn-text-culqi');
+      const spinner = document.getElementById('btn-spinner-culqi');
+      avisar('');
+      btn.disabled = true; spinner.classList.remove('hidden');
+      texto.textContent = 'Conectando con Culqi...';
+      try {
+        const data = await postJson('/api/v2/venta/culqi/sesion', { booking_id: booking.bookingId });
+        if (data.status === 'ya_pagado') return emitirBoletos(data.referencia_pago, 'CULQI');
+        mostrarMonto(data.monto_total);
+        mostrarPedido(data.pedido);
+        saveBooking({ pagoIniciado: data.referencia_pago });
+        recordarPagoEnCurso(data.pedido, 'culqi', data.monto_total);
+        await cargarScript(data.checkout_js);
+        abrirCulqi(data);
+      } catch (err) {
+        if (err.status === 403) return compraExpirada();
+        avisar(err.message || 'No pudimos conectar con Culqi.');
+      } finally {
+        btn.disabled = false; spinner.classList.add('hidden');
+        texto.innerHTML = `Pagar S/ <span class="btn-monto">${total.toFixed(2)}</span>`;
       }
     });
 
@@ -611,7 +707,7 @@
     // un cobro, se le pregunta si ya pagó ANTES de ofrecerle pagar otra vez.
     function pagoReclamado(texto) {
       avisar(texto);
-      ['selector-medio', 'container-yupy', 'container-niubiz'].forEach(id => {
+      ['selector-medio', 'container-yupy', 'container-niubiz', 'container-culqi'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.classList.add('hidden');
       });

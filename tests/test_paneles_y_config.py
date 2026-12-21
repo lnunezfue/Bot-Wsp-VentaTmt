@@ -187,7 +187,7 @@ def test_ventas_por_pasarela_separa_yupy_y_niubiz(panel):
     _venta_pagada("b-anu", "niubiz", 888, estado="anulada")                # anulada: no cuenta
     d = panel.get("/api/paneles/ventas", headers=CLAVE).json()["pasarelas"]
     r = {x["pasarela"]: x for x in d["resumen"]}
-    assert set(r) == {"yupy", "niubiz"}                                   # sin 'sin_dato' si no lo hay
+    assert set(r) == {"yupy", "niubiz", "culqi"}                                   # sin 'sin_dato' si no lo hay
     assert (r["yupy"]["ventas"], r["yupy"]["ingresos"]) == (2, 150.0)
     assert (r["niubiz"]["ventas"], r["niubiz"]["ingresos"]) == (2, 100.0)
     assert len(d["por_dia"]) == 1
@@ -207,9 +207,9 @@ def test_pasarela_nula_es_yupy_y_sin_fila_de_pago_se_reconoce_por_la_referencia(
     assert r["yupy"]["ventas"] == 2 and r["niubiz"]["ventas"] == 1 and r["sin_dato"]["ventas"] == 1
 
 
-def test_sin_ventas_igual_muestra_las_dos_pasarelas_en_cero(panel):
+def test_sin_ventas_igual_muestra_las_pasarelas_en_cero(panel):
     d = panel.get("/api/paneles/ventas", headers=CLAVE).json()["pasarelas"]
-    assert [(x["pasarela"], x["ventas"]) for x in d["resumen"]] == [("yupy", 0), ("niubiz", 0)]
+    assert [(x["pasarela"], x["ventas"]) for x in d["resumen"]] == [("yupy", 0), ("niubiz", 0), ("culqi", 0)]
     assert d["por_dia"] == []
 
 

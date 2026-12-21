@@ -132,9 +132,26 @@ def init_db() -> None:
                     WHERE resuelta = 1
                     """
                 )
+    _quitar_check_de_pasarela_apagada(con)
     for sql in _INDICES_NUEVOS:
         con.execute(sql)
     con.commit()
+
+
+def _quitar_check_de_pasarela_apagada(con) -> None:
+    """
+    Las bases creadas antes de Culqi tienen CHECK (medio IN ('yupy', 'niubiz')): apagar
+    'culqi' desde el panel fallaría. SQLite no quita un CHECK con ALTER: se reconstruye la
+    tabla conservando sus filas. Idempotente: si ya no tiene el CHECK, no hace nada.
+    """
+    fila = con.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pasarela_apagada'").fetchone()
+    if not fila or "CHECK" not in (fila["sql"] or "").upper():
+        return
+    con.execute("DROP TABLE IF EXISTS pasarela_apagada_nueva")
+    con.execute("CREATE TABLE pasarela_apagada_nueva (medio TEXT PRIMARY KEY, motivo TEXT, apagada_en TEXT NOT NULL)")
+    con.execute("INSERT INTO pasarela_apagada_nueva SELECT medio, motivo, apagada_en FROM pasarela_apagada")
+    con.execute("DROP TABLE pasarela_apagada")
+    con.execute("ALTER TABLE pasarela_apagada_nueva RENAME TO pasarela_apagada")
 
 
 @contextmanager

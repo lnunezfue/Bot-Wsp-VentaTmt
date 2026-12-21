@@ -805,6 +805,7 @@ def anular_bono(codigo: str, x_paneles_token: str | None = Header(None)):
 PASARELAS = {
     "yupy": "Yupy — QR (Yape, Plin)",
     "niubiz": "Niubiz — Tarjeta (Visa, Mastercard)",
+    "culqi": "Culqi — Tarjeta y Yape",
 }
 
 
@@ -877,7 +878,7 @@ def admin_pasarelas(x_paneles_token: str | None = Header(None)):
 
 
 @router.post("/admin/pasarelas/{medio}")
-def admin_fijar_pasarela(medio: Literal["yupy", "niubiz"], body: CambioActiva, request: Request,
+def admin_fijar_pasarela(medio: Literal["yupy", "niubiz", "culqi"], body: CambioActiva, request: Request,
                          x_paneles_token: str | None = Header(None)):
     _verificar(x_paneles_token, "admin")
     _exigir_clave_admin("PANELES_CLAVE_PASARELAS", body.clave, request)

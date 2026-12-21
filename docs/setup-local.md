@@ -39,6 +39,9 @@ consola de cada protección relajada.
 | `NIUBIZ_MERCHANT_ID`, `NIUBIZ_USUARIO`, `NIUBIZ_PASSWORD` | — | Pago con tarjeta. Sin `NIUBIZ_MERCHANT_ID` la opción no se muestra; con él, en producción se exigen usuario y clave. Nunca en el código. |
 | `NIUBIZ_BASE_URL`, `NIUBIZ_CHECKOUT_JS` | — | Defecto: sandbox. Cambiar ambas al pasar a producción: `https://apiprod.vnforapps.com` y `https://static-content.vnforapps.com/v2/js/checkout.js` (comprobado 2026-10-12; `apiprod.niubiz.com.pe` no existe y da `ConnectionError`). |
 | `NIUBIZ_SESION_SEGUNDOS` | — | Tiempo que el reaper respeta mientras el cliente escribe su tarjeta (defecto 900). |
+| `CULQI_PUBLIC_KEY`, `CULQI_SECRET_KEY` | — | Pago con tarjeta y Yape (Culqi Checkout). Llaves del CulqiPanel → Desarrollo → API Keys: `pk_test_`/`sk_test_` para integración, `pk_live_`/`sk_live_` para producción (las dos del mismo ambiente). La pública va al navegador; la **secreta solo aquí**, nunca en el código ni en un chat. Sin las dos, la opción no se muestra. |
+| `CULQI_BASE_URL`, `CULQI_SESION_SEGUNDOS` | `https://api.culqi.com/v2`, 900 | URL del API y tiempo que el reaper respeta mientras el cliente paga. |
+| `PASARELAS_DESACTIVADAS` | — | Pasarelas que no se ofrecen aunque estén configuradas, p. ej. `yupy,niubiz` cuando Culqi las reemplaza. Reversible: quitar la variable las vuelve a ofrecer. El panel también las apaga. |
 | `URL_TERMINOS` | — | Enlace de Términos y Condiciones que va en el correo con los boletos (desde 2026-10-15 WhatsApp ya no los pide). Defecto: `https://transportesmoquegua.com/terminos-pasajes.html` (`/terminos` da 404). |
 | `WHATSAPP_TOKEN`, `PHONE_NUMBER_ID` | prod | Envío del botón de compra. |
 | `META_VERIFY_TOKEN` | prod | Verificación del webhook. Sin ella, 403. |

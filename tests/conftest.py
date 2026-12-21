@@ -368,6 +368,47 @@ class NiubizFalso:
                             **({"TRANSACTION_DATE": self.fecha} if self.fecha else {})}}
 
 
+class CulqiFalso:
+    """
+    Culqi sin red: guarda qué se cobró; `rechazar`/`monto_cobrado`/`sin_respuesta` simulan casos.
+    Apagado por defecto (como en un servidor sin llaves): los tests de Culqi lo encienden.
+    """
+    configurado = False
+    public_key = "pk_test_0000000000000000"
+
+    def __init__(self):
+        self.cargos: list[dict] = []
+        self.rechazar = False
+        self.monto_cobrado = None        # céntimos; None = cobra lo pedido
+        self.sin_respuesta = False
+        self.no_cobro = False            # llave mala / límite: seguro que no cobró
+        self.marca = "Visa"
+        self.respuesta_extra: dict = {}
+
+    def crear_cargo(self, token, monto, pedido, email, descripcion, booking_id):
+        import pagos_culqi
+        from pagos_culqi import ErrorCulqi, ErrorCulqiNoCobro
+        if self.no_cobro:
+            raise ErrorCulqiNoCobro("Culqi no aceptó la petición de cobro (401: llave inválida).")
+        if self.sin_respuesta:
+            raise ErrorCulqi("Culqi no respondió al cobrar (Timeout).")
+        self.cargos.append({"token": token, "monto": monto, "pedido": pedido, "email": email,
+                            "descripcion": descripcion, "booking_id": booking_id})
+        if self.rechazar:
+            return {"object": "error", "type": "card_error", "code": "card_declined",
+                    "merchant_message": "The card was declined", "user_message": "La tarjeta fue rechazada."}
+        centimos = self.monto_cobrado if self.monto_cobrado is not None else pagos_culqi.a_centimos(monto)
+        return {"object": "charge", "id": f"chr_test_{len(self.cargos):012d}", "amount": centimos,
+                "currency_code": "PEN", "capture": True, "email": email,
+                "outcome": {"type": "venta_exitosa", "code": "AUT0000",
+                            "merchant_message": "La operación de venta ha sido autorizada exitosamente",
+                            "user_message": "Su compra ha sido exitosa."},
+                "metadata": {"pedido": pedido, "booking_id": booking_id},
+                "source": {"object": "token", "id": token, "card_number": "411111******1111",
+                           "iin": {"card_brand": self.marca}},
+                **self.respuesta_extra}
+
+
 @pytest.fixture
 def entorno_venta(monkeypatch, tmp_path):
     """api_ventas con JELAF HTTP falso (modo REAL contra el doble), Yupy falso y Meta interceptado."""
@@ -378,12 +419,14 @@ def entorno_venta(monkeypatch, tmp_path):
     vendedor = VendedorHttp(jelaf, capacidad=10, simulacion=False)
     yupy = YupyFalso()
     niubiz = NiubizFalso()
+    culqi = CulqiFalso()
     enviados: list[str] = []
 
     monkeypatch.setattr(api_ventas, "pool_jelaf", vendedor)
     monkeypatch.setattr(api_ventas, "jelaf", jelaf)
     monkeypatch.setattr(api_ventas, "yupy", yupy)
     monkeypatch.setattr(api_ventas, "niubiz", niubiz)
+    monkeypatch.setattr(api_ventas, "culqi", culqi)
     # El envío real queda a mano para probar qué pasa cuando Meta falla.
     enviar_boton_compra_real = api_ventas.enviar_boton_compra
     monkeypatch.setattr(api_ventas, "enviar_boton_compra", lambda n, *a, **k: enviados.append(n))
@@ -411,7 +454,7 @@ def entorno_venta(monkeypatch, tmp_path):
 
     e = Entorno()
     e.api, e.vendedor, e.jelaf, e.yupy, e.enviados = api_ventas, vendedor, jelaf, yupy, enviados
-    e.niubiz, e.enviar_boton_compra_real = niubiz, enviar_boton_compra_real
+    e.niubiz, e.culqi, e.enviar_boton_compra_real = niubiz, culqi, enviar_boton_compra_real
     e.correos_enviados = correos_enviados
     e.resultados_correo = resultados_correo
     return e

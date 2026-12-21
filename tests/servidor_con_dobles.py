@@ -17,6 +17,9 @@ Con `--correo-real` pide los datos de un SMTP (p. ej. Gmail con contraseña de
 aplicación) y manda de verdad el correo con los boletos de prueba al terminar
 la compra. Sin esa opción, el correo no sale (queda "No pudimos enviarlo").
 
+Culqi (tarjeta y Yape) también: el Culqi Checkout es un doble servido por este backend
+(/__dobles/culqi-checkout.js) con un botón "Pagar (simulado)" que entrega un token.
+
 El pago con tarjeta (Niubiz) sí se recorre entero: el checkout.js es un doble
 servido por este backend (/__dobles/niubiz-checkout.js) con un botón "Pagar
 (simulado)". `--web http://localhost:5502` dice adónde vuelve Niubiz (pago.html).
@@ -85,13 +88,18 @@ def main():
     api_ventas.jelaf = jelaf
     api_ventas.yupy = yupy
     api_ventas.niubiz = conftest.NiubizFalso()
+    api_ventas.culqi = conftest.CulqiFalso()
+    api_ventas.culqi.configurado = True
     puerto = int(_arg("--puerto", "8000"))
     web = _arg("--web", "http://localhost:5502").rstrip("/")
     api_ventas.CONFIG = dataclasses.replace(
         api_ventas.CONFIG,
         niubiz_checkout_js=f"http://127.0.0.1:{puerto}/__dobles/niubiz-checkout.js",
         url_frontend=f"{web}/buscar-viaje.html",
+        correo_remitente=api_ventas.CONFIG.correo_remitente or "ventas@empresa.test",
     )
+    import pagos_culqi
+    pagos_culqi.SCRIPT_CHECKOUT = f"http://127.0.0.1:{puerto}/__dobles/culqi-checkout.js"
     if "--correo-real" in sys.argv:
         # Todo falso (JELAF, Yupy, Niubiz) MENOS el correo: los boletos (de
         # mentira) salen por SMTP real al correo que se escriba en la compra.
@@ -122,6 +130,28 @@ def main():
           };
           form.appendChild(b);
         })();
+        """
+        return Response(content=js, media_type="application/javascript")
+
+    @api_ventas.app.get("/__dobles/culqi-checkout.js")
+    def culqi_checkout_js():
+        # Imita Culqi Checkout: open() muestra un botón que "paga" y entrega un token a `culqi`.
+        js = """
+        window.CulqiCheckout = function (publicKey, config) {
+          var self = this;
+          this.open = function () {
+            var d = document.createElement('div');
+            d.style.cssText = 'position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;z-index:99';
+            d.innerHTML = '<button id="culqi-simulado" style="background:#fff;padding:18px 28px;border-radius:12px;font-weight:700">'
+              + 'Culqi (simulado): pagar ' + (config.settings.amount / 100).toFixed(2) + ' ' + config.settings.currency + '</button>';
+            document.body.appendChild(d);
+            d.querySelector('button').onclick = function () {
+              self.token = { id: 'tkn_test_demo' + Date.now() };
+              d.remove(); self.culqi();
+            };
+          };
+          this.close = function () {};
+        };
         """
         return Response(content=js, media_type="application/javascript")
 

@@ -210,20 +210,20 @@ def _monto(cliente):
 
 def test_pasarela_apagada_no_se_ofrece_ni_abre_cobros(entorno_venta, cliente):
     correr(elegir_y_llenar(cliente))
-    assert _monto(cliente)["medios_pago"] == {"yupy": True, "niubiz": True}
+    assert _monto(cliente)["medios_pago"] == {"yupy": True, "niubiz": True, "culqi": False}
 
     registro.fijar_pasarela("yupy", False)
-    assert _monto(cliente)["medios_pago"] == {"yupy": False, "niubiz": True}
+    assert _monto(cliente)["medios_pago"] == {"yupy": False, "niubiz": True, "culqi": False}
     r = correr(cliente.post("/api/v2/venta/checkout", json={"booking_id": BOOKING}))
     assert r.status_code == 503 and entorno_venta.yupy.creadas == []
 
     registro.fijar_pasarela("niubiz", False)
-    assert _monto(cliente)["medios_pago"] == {"yupy": False, "niubiz": False}
+    assert _monto(cliente)["medios_pago"] == {"yupy": False, "niubiz": False, "culqi": False}
     r = correr(cliente.post("/api/v2/venta/niubiz/sesion", json={"booking_id": BOOKING}))
     assert r.status_code == 503 and entorno_venta.niubiz.sesiones == []
 
     registro.fijar_pasarela("yupy", True)
-    assert _monto(cliente)["medios_pago"] == {"yupy": True, "niubiz": False}
+    assert _monto(cliente)["medios_pago"] == {"yupy": True, "niubiz": False, "culqi": False}
 
 
 def test_cobro_abierto_antes_de_apagar_la_pasarela_se_entrega(entorno_venta, cliente):

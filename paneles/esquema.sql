@@ -223,7 +223,7 @@ CREATE TABLE IF NOT EXISTS pago (
     -- transacciones_anteriores TEXT (JSON): checkouts previos de la misma venta,
     -- agregada por db.init_db(). Si el cliente recarga la pantalla de pago se
     -- crea otro checkout, pero pudo haber pagado el anterior: no se olvida.
-    -- proveedor TEXT ('yupy' | 'niubiz', NULL = yupy) y autorizacion TEXT (JSON
+    -- proveedor TEXT ('yupy' | 'niubiz' | 'culqi', NULL = yupy) y autorizacion TEXT (JSON
     -- con el resumen de la autorizacion de Niubiz, sin datos de la tarjeta):
     -- agregadas por db.init_db(). Con Niubiz, yupy_transaction_id guarda
     -- "NIUBIZ-<pedido>" (el nombre de la columna es historico).
@@ -354,7 +354,8 @@ CREATE TABLE IF NOT EXISTS ciudad_cerrada (
 -- abiertos terminan (se verifican y emiten como siempre).
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS pasarela_apagada (
-    medio      TEXT PRIMARY KEY CHECK (medio IN ('yupy', 'niubiz')),
+    -- 'yupy' | 'niubiz' | 'culqi'. Sin CHECK: cada pasarela nueva obligaba a reconstruir la tabla.
+    medio      TEXT PRIMARY KEY,
     motivo     TEXT,
     apagada_en TEXT NOT NULL
 );

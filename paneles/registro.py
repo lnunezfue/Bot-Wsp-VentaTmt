@@ -1069,7 +1069,7 @@ def guardar_pago(booking_id: str, yupy_transaction_id: str, pedido: str,
     booking_id mientras siga 'pendiente'. Devuelve True si quedo guardado y
     None si la base fallo: en ese caso el llamador NO debe mostrar el
     checkout, porque despues no habria forma de verificar el pago.
-    `proveedor` es 'yupy' o 'niubiz' (con Niubiz, la referencia es "NIUBIZ-<pedido>").
+    `proveedor` es 'yupy', 'niubiz' o 'culqi' (la referencia es "NIUBIZ-<pedido>" o "CULQI-<pedido>").
     """
     t = ahora()
     tokens = _json({yupy_transaction_id: checkout_token} if checkout_token else {})
@@ -1100,20 +1100,25 @@ def guardar_pago(booking_id: str, yupy_transaction_id: str, pedido: str,
 
 
 @seguro
-def guardar_autorizacion_niubiz(booking_id: str, referencia: str, resumen: dict) -> bool:
+def guardar_autorizacion(booking_id: str, referencia: str, resumen: dict, proveedor: str) -> bool:
     """
-    Guarda el resumen de la autorizacion de Niubiz (sin datos de la tarjeta)
-    en el pago pendiente cuya referencia es `referencia`. True si quedo
-    guardado; False si el pago ya no es ese (el cliente abrio otro cobro).
+    Guarda el resumen del cobro hecho por NUESTRO servidor (sin datos de la tarjeta) en el
+    pago pendiente cuya referencia es `referencia` y que es de ese `proveedor`
+    ('niubiz' | 'culqi'). True si quedo guardado; False si el pago ya no es ese.
     """
     return db.escribir_contando(
         """
         UPDATE pago SET autorizacion = ?, actualizado_en = ?
-        WHERE booking_id = ? AND yupy_transaction_id = ? AND proveedor = 'niubiz'
+        WHERE booking_id = ? AND yupy_transaction_id = ? AND proveedor = ?
           AND estado = 'pendiente'
         """,
-        (_json(resumen), ahora(), booking_id, referencia),
+        (_json(resumen), ahora(), booking_id, referencia, proveedor),
     ) == 1
+
+
+def guardar_autorizacion_niubiz(booking_id: str, referencia: str, resumen: dict) -> bool:
+    """Autorizacion de Niubiz (ver guardar_autorizacion)."""
+    return guardar_autorizacion(booking_id, referencia, resumen, "niubiz")
 
 
 @seguro
