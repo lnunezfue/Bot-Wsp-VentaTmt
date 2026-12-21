@@ -90,6 +90,16 @@ def titulo_comprobante(venta: dict) -> str:
     return "FACTURA ELECTRÓNICA" if venta.get("comprobante") == "factura" else "BOLETA DE VENTA ELECTRÓNICA"
 
 
+def lineas_embarque(venta: dict) -> list[str]:
+    """El punto que eligió el cliente; las ventas antiguas no lo tienen."""
+    if not venta.get("embarque_lugar"):
+        return [f"EMBARQUE         : TERMINAL TERRESTRE {str(venta.get('origen') or '').upper()}"]
+    lineas = [f"EMBARQUE         : {venta['embarque_lugar']} {venta.get('embarque_hora') or ''}".strip()[:80]]
+    if venta.get("arribo_lugar"):
+        lineas.append(f"ARRIBO           : {venta['arribo_lugar']}"[:80])
+    return lineas
+
+
 def generar(venta: dict, boleto: dict, emitido_en: datetime) -> bytes:
     """
     venta: fila de `venta` (origen, destino, sale_en, nro_boleto).
@@ -127,11 +137,14 @@ def generar(venta: dict, boleto: dict, emitido_en: datetime) -> bytes:
         c.drawString(40, 610, f"R.U.C.           : {venta.get('ruc_cliente') or ''}")
         c.drawString(40, 595, f"Razón social     : {str(venta.get('razon_social') or '')[:70]}")
         c.drawString(40, 580, f"Dirección        : {str(venta.get('direccion_fiscal') or '')[:70]}")
-        c.drawString(40, 565, f"EMBARQUE         : TERMINAL TERRESTRE {origen}")
+        y = 565
     else:
         c.drawString(40, 610, f"Doc. Identidad   : {boleto.get('documento') or ''}")
         c.drawString(40, 595, f"Cliente          : {pasajero}")
-        c.drawString(40, 580, f"EMBARQUE         : TERMINAL TERRESTRE {origen}")
+        y = 580
+    for linea in lineas_embarque(venta):
+        c.drawString(40, y, linea)
+        y -= 13
 
     c.setFont("Helvetica-Bold", 10)
     c.drawString(40, 540, "DESCRIPCION")

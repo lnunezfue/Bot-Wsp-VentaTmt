@@ -130,6 +130,9 @@ CREATE INDEX IF NOT EXISTS ix_venta_compra ON venta(comprado_en);
 CREATE INDEX IF NOT EXISTS ix_venta_salida ON venta(sale_en);
 CREATE INDEX IF NOT EXISTS ix_venta_ruta   ON venta(origen, destino);
 CREATE INDEX IF NOT EXISTS ix_venta_estado ON venta(estado);
+-- La bandeja pregunta por cada incidencia si esa compra o ese teléfono terminó en boleto.
+CREATE INDEX IF NOT EXISTS ix_venta_booking ON venta(booking_id);
+CREATE INDEX IF NOT EXISTS ix_venta_telefono ON venta(telefono, comprado_en);
 
 -- ---------------------------------------------------------------------------
 -- BOLETO: un asiento vendido a una persona. Puente entre venta y cliente.
@@ -355,3 +358,44 @@ CREATE TABLE IF NOT EXISTS pasarela_apagada (
     motivo     TEXT,
     apagada_en TEXT NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- AJUSTE_PANEL: ajustes que el panel de Administración enciende o apaga sin
+-- reiniciar el backend. Hoy solo 'compra_whatsapp' (valor '1' o '0'): si el
+-- mensaje de bienvenida de WhatsApp lleva el botón "COMPRAR PASAJE". Una fila
+-- manda sobre COMPRA_WHATSAPP_ACTIVA del .env; sin fila, vale el .env.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS ajuste_panel (
+    clave      TEXT PRIMARY KEY,
+    valor      TEXT NOT NULL,
+    motivo     TEXT,
+    cambiado_en TEXT NOT NULL
+);
+
+-- ---------------------------------------------------------------------------
+-- USUARIO_PANEL / SESION_PANEL: personas que entran al tablero con usuario y
+-- contraseña y ven solo las secciones de `permisos` (JSON: ventas, incidencias,
+-- fidelizacion, sistema, admin, usuarios). La contraseña es un hash scrypt con
+-- sal; de la sesión solo se guarda el SHA-256 del token. Ver paneles/usuarios.py.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS usuario_panel (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    usuario           TEXT NOT NULL UNIQUE,
+    nombre            TEXT NOT NULL,
+    clave_hash        TEXT NOT NULL,
+    permisos          TEXT NOT NULL,
+    activo            INTEGER NOT NULL DEFAULT 1,
+    creado_en         TEXT NOT NULL,
+    ultimo_ingreso    TEXT,
+    intentos_fallidos INTEGER NOT NULL DEFAULT 0,
+    bloqueado_hasta   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sesion_panel (
+    token_hash TEXT PRIMARY KEY,
+    usuario_id INTEGER NOT NULL REFERENCES usuario_panel(id) ON DELETE CASCADE,
+    creada_en  TEXT NOT NULL,
+    expira_en  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_sesion_panel_usuario ON sesion_panel(usuario_id);
+

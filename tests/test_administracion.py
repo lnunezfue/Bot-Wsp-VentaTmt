@@ -237,3 +237,40 @@ def test_cobro_abierto_antes_de_apagar_la_pasarela_se_entrega(entorno_venta, cli
     r = correr(cliente.post("/api/v2/venta/confirmar", json={"booking_id": BOOKING, "referencia_pago": tx}))
     assert r.status_code == 200
     assert consultas.venta_de_booking(BOOKING)["estado"] == "emitida"
+
+
+# --- Botón de compra de WhatsApp (2026-10-21) ----------------------------------------- #
+def test_boton_de_compra_sin_tocar_muestra_lo_del_env(panel):
+    from paneles.api_paneles import configurar_admin
+    configurar_admin(compra_whatsapp_env=lambda: False)
+    try:
+        d = panel.get("/api/paneles/admin/boton-compra", headers=CLAVE).json()
+        assert (d["activa"], d["origen"], d["en_env"]) == (False, "env", False)
+    finally:
+        configurar_admin()
+
+
+def test_boton_de_compra_se_enciende_y_apaga_desde_el_panel(panel):
+    ruta = "/api/paneles/admin/boton-compra"
+    assert panel.post(ruta, json={"activa": False, "motivo": "Trámites con Niubiz", "clave": PASARELAS},
+                      headers=CLAVE).status_code == 200
+    d = panel.get(ruta, headers=CLAVE).json()
+    assert (d["activa"], d["origen"], d["motivo"]) == (False, "panel", "Trámites con Niubiz") and d["cambiado_en"]
+    assert panel.post(ruta, json={"activa": True, "motivo": "ya no se guarda", "clave": PASARELAS},
+                      headers=CLAVE).status_code == 200
+    d = panel.get(ruta, headers=CLAVE).json()
+    assert (d["activa"], d["origen"], d["motivo"]) == (True, "panel", None)
+
+
+def test_boton_de_compra_exige_la_clave_y_el_token_del_panel(panel, monkeypatch):
+    ruta = "/api/paneles/admin/boton-compra"
+    assert panel.get(ruta).status_code == 401
+    assert panel.post(ruta, json={"activa": False, "clave": PASARELAS}).status_code == 401
+    for clave in (None, "", "equivocada", CIUDADES):
+        cuerpo = {"activa": False} if clave is None else {"activa": False, "clave": clave}
+        assert panel.post(ruta, json=cuerpo, headers=CLAVE).status_code == 403, clave
+    assert consultas.compra_whatsapp_panel() is None                 # nada quedó guardado
+    monkeypatch.delenv("PANELES_CLAVE_PASARELAS")
+    r = panel.post(ruta, json={"activa": False, "clave": "cualquiera"}, headers=CLAVE)
+    assert r.status_code == 503 and "PANELES_CLAVE_PASARELAS" in r.json()["detail"]
+    assert consultas.compra_whatsapp_panel() is None

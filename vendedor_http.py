@@ -33,7 +33,7 @@ import itertools
 import json
 import logging
 import time
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -50,6 +50,8 @@ from venta_jelaf import (
     Pasajero,
     asiento_en_plano,
     boletos_de_respuesta,
+    punto_elegido,
+    puntos_de_turno,
     cliente_para_jelaf,
     cuerpo_bloqueo,
     cuerpo_comprobante,
@@ -95,10 +97,15 @@ class VentaHttp:
         self.pago_preparado = False
         self.en_fase_pago = False
         self.pago_pendiente_hasta = 0.0
+        # Asientos retenidos 30 min para emitir a mano (Yape detectado o «Ya pagué»). Aparte del
+        # cobro: un cobro que falla pone pago_pendiente_hasta en 0 y borraba la retención (#836).
+        self.retencion_hasta = 0.0
         self.fase_emision: str | None = None  # None | preparando | aceptado | rechazado
         self.datos_pago: DatosPago | None = None
         self.facturacion: Facturacion | None = None   # None = boleta
         self.correo: str | None = None                # adonde se mandan los boletos
+        self.embarque_codigo: str | None = None       # None = el primero del turno
+        self.arribo_codigo: str | None = None
         self._emitida = False
         self._bloqueos_soltados = False        # liberarArregloAsientos ya se envió (paso previo a emitir)
 
@@ -111,6 +118,11 @@ class VentaHttp:
     def tocar_actividad(self) -> None:
         self.last_activity = time.monotonic()
 
+    def cobro_en_curso(self, ahora: float | None = None) -> bool:
+        """¿El cliente puede estar pagando, o sus asientos están retenidos? Entonces no se suelta."""
+        ahora = time.monotonic() if ahora is None else ahora
+        return ahora < max(self.pago_pendiente_hasta, self.retencion_hasta)
+
     def segundos_inactivo(self) -> float:
         return time.monotonic() - self.last_activity
 
@@ -121,8 +133,8 @@ class VentaHttp:
         if self.estado != "en_uso":
             return None
         ahora = time.monotonic() if ahora is None else ahora
-        if ahora < self.pago_pendiente_hasta:
-            return None                       # checkout de Yupy vivo: el cliente puede estar pagando (N4)
+        if self.cobro_en_curso(ahora):
+            return None                       # checkout vivo (N4) o asientos retenidos
         silencio = ahora - self.last_activity
         if silencio > self.timeout_inactividad():
             return f"inactividad de {int(silencio)}s"
@@ -316,6 +328,29 @@ class VentaHttp:
                     for a in self._asientos_para_jelaf()]
         await asyncio.to_thread(self.vendedor.jelaf.grabar_pasajeros, clientes)
 
+    async def puntos_disponibles(self) -> dict:
+        """Embarques y arribos que se ofrecen en este viaje."""
+        turno = await self._turno_crudo()
+        ahora = tiempo.ahora_dt().replace(tzinfo=None)
+        return puntos_de_turno(turno, datetime.strptime(self.viaje.fecha_jelaf, "%d/%m/%Y").date(), ahora)
+
+    async def definir_puntos(self, embarque: str | None, arribo: str | None) -> dict:
+        """
+        Embarque y arribo de toda la compra. Solo los que se ofrecen en este viaje: el código
+        viene del navegador. Devuelve lo elegido, sin datos de nadie, para la bitácora.
+        """
+        if self.fase_emision is not None or self._emitida:
+            raise DatosIncompletos("Esta compra ya se está emitiendo: no se puede cambiar el embarque.")
+        puntos = await self.puntos_disponibles()
+        elegido_e = next((p for p in puntos["embarques"] if p["codigo"] == embarque), None)
+        elegido_a = next((p for p in puntos["arribos"] if p["codigo"] == arribo), None)
+        if (embarque is not None and elegido_e is None) or (arribo is not None and elegido_a is None):
+            raise DatosIncompletos("Ese punto de embarque o de arribo ya no está disponible. Elige otro.")
+        self.embarque_codigo, self.arribo_codigo = embarque, arribo
+        self.tocar_actividad()
+        return {"lugar": (elegido_e or {}).get("lugar"), "hora": (elegido_e or {}).get("hora"),
+                "arribo": (elegido_a or {}).get("lugar")}
+
     def definir_comprobante(self, facturacion: Facturacion | None) -> None:
         """Boleta (None) o factura. Antes de emitir; la ficha se vuelve a grabar con el RUC."""
         if self.fase_emision is not None or self._emitida:
@@ -381,6 +416,7 @@ class VentaHttp:
             correlativo=jelaf.correlativo or {}, asientos=asientos,
             pago=self.datos_pago or DatosPago(), fecha_viaje_jelaf=self.viaje.fecha_jelaf,
             hoy=self.vendedor.hoy(), factura=self.facturacion,
+            embarque_codigo=self.embarque_codigo, arribo_codigo=self.arribo_codigo,
         )
         numeros = [a.numero for a in asientos]
 
@@ -446,10 +482,12 @@ class VentaHttp:
                 "materno": a.pasajero.materno,
             })
         self.tocar_actividad()
-        embarque = next((e for e in (turno.get("ListaEmbarques") or []) if isinstance(e, dict)), {})
+        embarque = punto_elegido(turno.get("ListaEmbarques"), self.embarque_codigo)
+        arribo = punto_elegido(turno.get("ListaArribos"), self.arribo_codigo)
         return {"boletos": boletos, "anomalia_boleto": anomalia, "popup_autorizacion": None,
                 # Para el correo con el detalle de compra (terminal y hora de embarque).
-                "embarque": {"lugar": embarque.get("Lugar") or None, "hora": embarque.get("Hora") or None},
+                "embarque": {"lugar": embarque.get("Lugar") or None, "hora": embarque.get("Hora") or None,
+                             "arribo": arribo.get("Lugar") or None},
                 "simulado": self.vendedor.simulacion,
                 "comprobante_jelaf": comprobante_ok, "asientos_sin_nombre": sin_nombre,
                 "diagnostico_nombre": diagnostico}

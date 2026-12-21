@@ -41,6 +41,11 @@ _COLUMNAS_NUEVAS = [
     # Atencion de incidencias: estado del caso y ultima actualizacion.
     ("incidencia", "estado", "TEXT NOT NULL DEFAULT 'abierta'"),
     ("incidencia", "actualizada_en", "TEXT"),
+    # El mismo error de la misma compra es UNA incidencia con contador (no una por intento) y
+    # las que el sistema cierra solo (la compra terminó en boleto / era una repetida) lo dicen aquí:
+    # compra_terminada | repetida. NULL = nadie la cerró automáticamente.
+    ("incidencia", "repeticiones", "INTEGER NOT NULL DEFAULT 1"),
+    ("incidencia", "cierre_auto", "TEXT"),
     # Bonos personales: el codigo solo sirve para ese documento.
     ("codigo_descuento", "documento_exclusivo", "TEXT"),
     ("codigo_descuento", "regla_id", "INTEGER"),
@@ -56,11 +61,16 @@ _COLUMNAS_NUEVAS = [
     ("venta", "correo", "TEXT"),
     ("venta", "embarque_lugar", "TEXT"),
     ("venta", "embarque_hora", "TEXT"),
+    ("venta", "arribo_lugar", "TEXT"),      # N70-SN: el cliente elige dónde sube y dónde baja
     # Estado del correo (pendiente | enviado | fallido), motivo para el cliente y
     # cuántas veces lo corrigió/reenvió desde la pantalla final.
     ("venta", "correo_estado", "TEXT"),
     ("venta", "correo_motivo", "TEXT"),
     ("venta", "correo_reenvios", "INTEGER NOT NULL DEFAULT 0"),
+    # Cuándo salió el último correo y su Message-ID (para saber, en el panel, si se envió y
+    # para cruzarlo con un aviso de rebote; 2026-10-22).
+    ("venta", "correo_enviado_en", "TEXT"),
+    ("venta", "correo_message_id", "TEXT"),
     # WhatsApp responde una vez al día por número (2026-10-15): fecha de Lima de la última respuesta.
     ("contacto", "respondido_el", "TEXT"),
 ]

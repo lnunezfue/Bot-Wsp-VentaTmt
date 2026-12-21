@@ -8,11 +8,13 @@ api_paneles.py sea una cascara delgada sobre este archivo.
 
 from __future__ import annotations
 
+import json
+import re
 from datetime import date, datetime, timedelta
 
 import privacidad
 
-from . import db, tiempo
+from . import atencion, db, tiempo
 from .registro import DIAS_DORMIDO, PASOS, VIAJES_FRECUENTE, VIAJES_OCASIONAL
 
 DIAS_SEMANA = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
@@ -41,6 +43,89 @@ def rango(desde: str | None = None, hasta: str | None = None, dias: int = 7) -> 
 # ===========================================================================
 #  PANEL 1 - VENTAS
 # ===========================================================================
+
+# Tramos del recorrido para «cuánto tardan en cada paso» (de un evento al siguiente).
+TRAMOS = [("enlace_abierto", "viaje_elegido", "Elegir el viaje"), ("viaje_elegido", "asiento_tocado", "Elegir asiento"),
+          ("asiento_tocado", "pasajero_lleno", "Llenar los datos"), ("pasajero_lleno", "pago_iniciado", "Llegar al pago"),
+          ("pago_iniciado", "pago_confirmado", "Pagar"), ("pago_confirmado", "boleto_emitido", "Emitir el boleto")]
+
+
+def _mediana(valores: list[float]) -> float | None:
+    if not valores:
+        return None
+    v = sorted(valores)
+    m = len(v) // 2
+    return v[m] if len(v) % 2 else (v[m - 1] + v[m]) / 2
+
+
+def _percentil(valores: list[float], p: float) -> float | None:
+    if not valores:
+        return None
+    v = sorted(valores)
+    return v[min(len(v) - 1, int(round(p * (len(v) - 1))))]
+
+
+def _segundos(a: str, b: str) -> float | None:
+    try:
+        s = (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds()
+    except (TypeError, ValueError):
+        return None
+    return s if s >= 0 else None
+
+
+def atencion_whatsapp(desde: str, hasta: str) -> dict:
+    """
+    Panel de Ventas, «Atención por WhatsApp» (29/10): cuántos escribieron, cuántas respuestas
+    mandó el bot, cuántos abrieron la página y compraron, y cuánto tardan. Todo sale de lo que
+    ya se guarda (evento, contacto, sesion_compra, venta): no hace falta tocar la base.
+    """
+    m = db.consultar_uno(
+        """
+        SELECT SUM(CASE WHEN paso = 'mensaje_recibido' THEN 1 ELSE 0 END) AS mensajes,
+               SUM(CASE WHEN paso = 'enlace_enviado' THEN 1 ELSE 0 END) AS respuestas,
+               COUNT(DISTINCT CASE WHEN paso = 'mensaje_recibido' THEN telefono END) AS personas
+        FROM evento WHERE ocurrido_en BETWEEN ? AND ? AND paso IN ('mensaje_recibido', 'enlace_enviado')
+        """, (desde, hasta))
+    nuevas = db.consultar_uno("SELECT COUNT(*) FROM contacto WHERE primer_mensaje BETWEEN ? AND ?", (desde, hasta))[0]
+    visitas = db.consultar_uno("SELECT COUNT(*) FROM sesion_compra WHERE abierta_en BETWEEN ? AND ?", (desde, hasta))[0]
+    compras = db.consultar_uno(
+        """
+        SELECT COUNT(*) AS compras,
+               COUNT(DISTINCT CASE WHEN telefono IN (SELECT telefono FROM evento WHERE paso = 'mensaje_recibido'
+                                                     AND ocurrido_en BETWEEN ? AND ?) THEN telefono END) AS de_whatsapp
+        FROM venta WHERE estado = 'emitida' AND comprado_en BETWEEN ? AND ?
+        """, (desde, hasta, desde, hasta))
+    hasta_comprar = [s for (a, b) in db.consultar(
+        """
+        SELECT s.abierta_en, v.comprado_en FROM venta v JOIN sesion_compra s ON s.booking_id = v.booking_id
+        WHERE v.estado = 'emitida' AND v.comprado_en BETWEEN ? AND ?
+        """, (desde, hasta)) if (s := _segundos(a, b)) is not None]
+    # Tiempo en la aplicación y por paso: los eventos de las sesiones que se abrieron en el rango.
+    pasos_de: dict[str, dict[str, str]] = {}
+    extremos: dict[str, list[str]] = {}
+    for booking, paso, cuando in db.consultar(
+        """
+        SELECT e.booking_id, e.paso, e.ocurrido_en FROM evento e JOIN sesion_compra s ON s.booking_id = e.booking_id
+        WHERE s.abierta_en BETWEEN ? AND ? ORDER BY e.booking_id, e.ocurrido_en
+        """, (desde, hasta)):
+        pasos_de.setdefault(booking, {}).setdefault(paso, cuando)
+        e = extremos.setdefault(booking, [cuando, cuando])
+        e[1] = cuando
+    en_app = [s for a, b in extremos.values() if a != b and (s := _segundos(a, b)) is not None]
+    tramos = []
+    for de, a, nombre in TRAMOS:
+        valores = [s for p in pasos_de.values() if de in p and a in p and (s := _segundos(p[de], p[a])) is not None]
+        tramos.append({"tramo": nombre, "mediana_seg": _mediana(valores), "sesiones": len(valores)})
+    personas = m["personas"] or 0
+    return {
+        "mensajes": m["mensajes"] or 0, "respuestas": m["respuestas"] or 0, "personas": personas,
+        "personas_nuevas": nuevas, "visitas": visitas, "compras": compras["compras"] or 0,
+        "compraron_de_whatsapp": compras["de_whatsapp"] or 0,
+        "conversion_personas": round((compras["de_whatsapp"] or 0) / personas * 100, 1) if personas else 0,
+        "hasta_comprar_mediana_seg": _mediana(hasta_comprar), "hasta_comprar_p90_seg": _percentil(hasta_comprar, 0.9),
+        "en_app_mediana_seg": _mediana(en_app), "tramos": tramos,
+    }
+
 
 def resumen_ventas(desde: str, hasta: str) -> dict:
     v = db.consultar_uno(
@@ -141,6 +226,52 @@ def ventas_por_dia(desde: str, hasta: str) -> list[dict]:
     ]
 
 
+# Pasarela con la que se pagó cada venta (2026-10-21). Sale de pago.proveedor
+# ('yupy' | 'niubiz'; NULL = yupy, ver esquema.sql). Una venta sin fila en pago
+# (antigua o de prueba) se reconoce por su referencia ("NIUBIZ-<pedido>" es de
+# Niubiz); si tampoco hay referencia, queda como 'sin_dato'. Solo lectura.
+PASARELAS = ("yupy", "niubiz")
+_PASARELA_SQL = """CASE WHEN p.booking_id IS NOT NULL THEN COALESCE(p.proveedor, 'yupy')
+                        WHEN v.referencia_pago LIKE 'NIUBIZ-%' THEN 'niubiz'
+                        WHEN v.referencia_pago IS NOT NULL THEN 'yupy'
+                        ELSE 'sin_dato' END"""
+
+
+def ventas_por_pasarela(desde: str, hasta: str) -> dict:
+    """
+    Cobros del rango por pasarela: total y por día. Cuenta lo que la pasarela
+    cobró de verdad: ventas 'emitida' y 'cobrada_sin_emitir' (cobrada, aún sin
+    boleto). No cuenta 'simulada' ni 'anulada'. Siempre trae yupy y niubiz,
+    aunque una no tenga ventas; 'sin_dato' solo si hay alguna.
+    """
+    filas = db.consultar(
+        f"""
+        SELECT {_PASARELA_SQL} AS pasarela, date(v.comprado_en) AS dia,
+               COUNT(*) AS ventas,
+               COALESCE(SUM(v.cantidad_asientos), 0) AS boletos,
+               COALESCE(SUM(v.monto_total), 0)       AS ingresos
+        FROM venta v LEFT JOIN pago p ON p.booking_id = v.booking_id
+        WHERE v.estado IN ('emitida', 'cobrada_sin_emitir') AND v.comprado_en BETWEEN ? AND ?
+        GROUP BY pasarela, dia ORDER BY dia
+        """,
+        (desde, hasta),
+    )
+    total: dict[str, dict] = {k: {"pasarela": k, "ventas": 0, "boletos": 0, "ingresos": 0.0} for k in PASARELAS}
+    por_dia: dict[str, dict] = {}
+    for f in filas:
+        t = total.setdefault(f["pasarela"], {"pasarela": f["pasarela"], "ventas": 0, "boletos": 0, "ingresos": 0.0})
+        t["ventas"] += f["ventas"]
+        t["boletos"] += f["boletos"]
+        t["ingresos"] += f["ingresos"]
+        d = por_dia.setdefault(f["dia"], {"dia": f["dia"], "ventas": {}, "ingresos": {}})
+        d["ventas"][f["pasarela"]] = f["ventas"]
+        d["ingresos"][f["pasarela"]] = round(f["ingresos"], 2)
+    resumen = [t for t in total.values() if t["pasarela"] in PASARELAS or t["ventas"]]
+    for t in resumen:
+        t["ingresos"] = round(t["ingresos"], 2)
+    return {"resumen": resumen, "por_dia": list(por_dia.values())}
+
+
 def rutas_top(desde: str, hasta: str, limite: int = 8) -> list[dict]:
     filas = db.consultar(
         """
@@ -179,12 +310,13 @@ def servicios_top(desde: str, hasta: str) -> list[dict]:
 
 def ultimas_ventas(limite: int = 20) -> list[dict]:
     filas = db.consultar(
-        """
+        f"""
         SELECT v.id, v.comprado_en, v.nro_boleto, v.origen, v.destino, v.servicio,
                v.monto_total, v.estado, v.codigo_descuento,
+               {_PASARELA_SQL} AS pasarela,
                (SELECT GROUP_CONCAT(b.asiento, ', ') FROM boleto b WHERE b.venta_id = v.id) AS asientos,
                (SELECT b.documento FROM boleto b WHERE b.venta_id = v.id LIMIT 1) AS documento
-        FROM venta v
+        FROM venta v LEFT JOIN pago p ON p.booking_id = v.booking_id
         ORDER BY v.comprado_en DESC LIMIT ?
         """,
         (limite,),
@@ -254,7 +386,7 @@ def resumen_incidencias(desde: str, hasta: str) -> dict:
                SUM(CASE WHEN severidad = 'grave'   THEN 1 ELSE 0 END) AS graves,
                SUM(CASE WHEN severidad = 'leve'    THEN 1 ELSE 0 END) AS leves,
                SUM(CASE WHEN resuelta = 0 THEN 1 ELSE 0 END) AS abiertas
-        FROM incidencia WHERE ocurrido_en BETWEEN ? AND ?
+        FROM incidencia WHERE ocurrido_en BETWEEN ? AND ? AND cierre_auto IS NULL
         """,
         (desde, hasta),
     )
@@ -286,7 +418,7 @@ def incidencias_por_tipo(desde: str, hasta: str) -> list[dict]:
     filas = db.consultar(
         """
         SELECT tipo, severidad, COUNT(*) AS n, MAX(ocurrido_en) AS ultima
-        FROM incidencia WHERE ocurrido_en BETWEEN ? AND ?
+        FROM incidencia WHERE ocurrido_en BETWEEN ? AND ? AND cierre_auto IS NULL
         GROUP BY tipo, severidad
         ORDER BY CASE severidad WHEN 'critica' THEN 0 WHEN 'grave' THEN 1 ELSE 2 END, n DESC
         """,
@@ -295,18 +427,233 @@ def incidencias_por_tipo(desde: str, hasta: str) -> list[dict]:
     return db.filas_a_dict(filas)
 
 
+# Abiertas con lo que la fila de la bandeja necesita: viaje y nombre del cliente (2026-10-22).
+_SQL_ABIERTAS = """
+    SELECT i.id, i.booking_id, COALESCE(i.telefono, s.telefono) AS telefono, i.tipo, i.severidad, i.mensaje,
+           i.contexto, i.ocurrido_en, i.estado, i.repeticiones,
+           s.origen, s.destino, s.fecha_viaje, s.hora_viaje,
+           COALESCE((SELECT TRIM(COALESCE(cl.nombres, '') || ' ' || COALESCE(cl.paterno, '')) FROM cliente cl
+                     WHERE cl.telefono = COALESCE(i.telefono, s.telefono) ORDER BY cl.ultima_compra DESC LIMIT 1),
+                    ct.nombre_wa) AS cliente
+    FROM incidencia i
+    LEFT JOIN sesion_compra s ON s.booking_id = i.booking_id
+    LEFT JOIN contacto ct ON ct.telefono = COALESCE(i.telefono, s.telefono)
+    WHERE i.resuelta = 0 AND ({donde})
+    ORDER BY CASE i.severidad WHEN 'critica' THEN 0 WHEN 'grave' THEN 1 ELSE 2 END, i.ocurrido_en DESC
+    LIMIT ?
+"""
+
+
 def incidencias_abiertas(limite: int = 20) -> list[dict]:
-    filas = db.consultar(
+    return db.filas_a_dict(db.consultar(_SQL_ABIERTAS.format(donde="1 = 1"), (limite,)))
+
+
+# Leves que cuentan un intento de compra (para «intentó varias veces y no compró»).
+_LEVES_DE_COMPRA = ("asiento_no_disponible", "pago_rechazado", "sesion_liberada", "pool_ocupado")
+VENTANA_SENAL_HORAS = 24
+
+
+def dinero_resuelto(booking_id: str) -> bool:
+    """¿Una persona ya resolvió el dinero de esta compra (boleto a mano, devolución, otra compra, derivada)?"""
+    acciones = tuple(sorted(atencion.RESUELVEN_DINERO))
+    return db.consultar_uno(
+        f"""
+        SELECT 1 FROM atencion a JOIN incidencia i ON i.id = a.incidencia_id
+        WHERE i.booking_id = ? AND i.severidad = 'critica' AND i.resuelta = 1
+          AND a.accion IN ({",".join("?" * len(acciones))}) LIMIT 1
+        """, (booking_id, *acciones)) is not None
+
+
+def solucion_del_cliente(booking_id: str | None, telefono: str | None) -> dict | None:
+    """
+    Boleto a mano o devolución que el bot no ve como venta: de esta compra o, si no hay, un
+    boleto a mano del mismo teléfono (misma_compra = False). Para la ficha.
+    """
+    fila = db.consultar_uno(
         """
-        SELECT id, booking_id, telefono, tipo, severidad, mensaje, contexto, ocurrido_en, estado
-        FROM incidencia WHERE resuelta = 0
-        ORDER BY CASE severidad WHEN 'critica' THEN 0 WHEN 'grave' THEN 1 ELSE 2 END,
-                 ocurrido_en DESC
-        LIMIT ?
-        """,
-        (limite,),
-    )
-    return db.filas_a_dict(filas)
+        SELECT a.accion, a.nro_boleto, a.incidencia_id, a.creado_en,
+               CASE WHEN i.booking_id = ? THEN 1 ELSE 0 END AS misma_compra
+        FROM atencion a JOIN incidencia i ON i.id = a.incidencia_id
+        LEFT JOIN sesion_compra s ON s.booking_id = i.booking_id
+        WHERE i.severidad = 'critica' AND a.accion IN ('emitio_manual', 'devolucion', 'compro_otro')
+          AND (i.booking_id = ? OR (a.accion = 'emitio_manual' AND COALESCE(i.telefono, s.telefono) = ?))
+        ORDER BY misma_compra DESC, a.id DESC LIMIT 1
+        """, (booking_id, booking_id, telefono))
+    if fila is None:
+        return None
+    return {**dict(fila), "misma_compra": bool(fila["misma_compra"]), "etiqueta": atencion.ACCIONES[fila["accion"]][1]}
+
+
+def compras_leves_con_cobro_niubiz(horas: int) -> list[str]:
+    """Compras con una leve abierta y un cobro de Niubiz abierto de las últimas `horas`."""
+    desde = (tiempo.ahora_dt() - timedelta(hours=horas)).isoformat(timespec="seconds")
+    return [f[0] for f in db.consultar(
+        """
+        SELECT DISTINCT i.booking_id FROM incidencia i JOIN pago p ON p.booking_id = i.booking_id
+        WHERE i.resuelta = 0 AND i.severidad = 'leve' AND p.proveedor = 'niubiz' AND p.estado = 'pendiente'
+          AND p.creado_en >= ?
+        """, (desde,))]
+
+
+def veredictos_niubiz() -> dict[str, str]:
+    """Lo último que dijo Niubiz de cada compra, consultado desde la ficha (evento niubiz_consultado)."""
+    return {b: e for b, e in db.consultar(
+        "SELECT booking_id, json_extract(detalle, '$.estado') FROM evento "
+        "WHERE paso = 'niubiz_consultado' AND booking_id IS NOT NULL ORDER BY id") if e}
+
+
+def senales_de_leves() -> dict[int, str]:
+    """
+    Leves abiertas que SÍ piden a una persona (suben a «Por atender» y no se archivan):
+      - la compra abrió un cobro de Niubiz y no tiene boleto: pudo pagar con Yape (N63-SN),
+        salvo que Niubiz ya haya dicho que no pagó (29/10: seguían marcadas y no se archivaban);
+      - el mismo teléfono intentó 2 o más veces en 24 h y no compró: venta recuperable.
+    """
+    senales: dict[int, str] = {}
+    veredictos = veredictos_niubiz()
+    for f in db.consultar(
+            """
+            SELECT i.id, i.tipo, i.severidad, i.booking_id FROM incidencia i JOIN pago p ON p.booking_id = i.booking_id
+            WHERE i.resuelta = 0 AND i.severidad = 'leve' AND COALESCE(p.proveedor, 'yupy') = 'niubiz'
+              AND NOT EXISTS (SELECT 1 FROM venta v WHERE v.booking_id = i.booking_id AND v.estado = 'emitida')
+            """):
+        if atencion.cola_de(f["tipo"], f["severidad"]) != "leve":
+            continue
+        veredicto = veredictos.get(f["booking_id"])
+        if veredicto in atencion.VEREDICTOS_NO_PAGO:
+            continue
+        senales[f["id"]] = ("Niubiz confirma que pagó y no tiene boleto: emitir a mano o devolver."
+                            if veredicto in atencion.VEREDICTOS_PAGADO else
+                            "Abrió un pago con Niubiz y no tiene boleto: pudo pagar con Yape. Consulta Niubiz.")
+    desde = (tiempo.ahora_dt() - timedelta(hours=VENTANA_SENAL_HORAS)).isoformat(timespec="seconds")
+    marcas = ",".join("?" * len(_LEVES_DE_COMPRA))
+    filas = db.consultar(
+        f"""
+        SELECT i.id, COALESCE(i.telefono, s.telefono) AS tel, i.ocurrido_en, i.repeticiones
+        FROM incidencia i LEFT JOIN sesion_compra s ON s.booking_id = i.booking_id
+        WHERE i.resuelta = 0 AND i.severidad = 'leve' AND i.tipo IN ({marcas}) AND i.ocurrido_en >= ?
+          AND COALESCE(i.telefono, s.telefono) IS NOT NULL
+        """, (*_LEVES_DE_COMPRA, desde))
+    por_tel: dict[str, list] = {}
+    for f in filas:
+        por_tel.setdefault(f["tel"], []).append(f)
+    for tel, lista in por_tel.items():
+        intentos = sum(f["repeticiones"] or 1 for f in lista)
+        if intentos < 2:
+            continue
+        primera = min(f["ocurrido_en"] for f in lista)
+        compro = db.consultar_uno("SELECT 1 FROM venta WHERE telefono = ? AND estado = 'emitida' AND comprado_en >= ? LIMIT 1",
+                                  (tel, primera))
+        if compro is None:     # el boleto emitido a mano no es una venta del bot, pero ya compró
+            compro = db.consultar_uno(
+                """
+                SELECT 1 FROM atencion a JOIN incidencia i ON i.id = a.incidencia_id
+                LEFT JOIN sesion_compra s ON s.booking_id = i.booking_id
+                WHERE a.accion IN ('emitio_manual', 'compro_otro') AND COALESCE(i.telefono, s.telefono) = ?
+                  AND a.creado_en >= ? LIMIT 1
+                """, (tel, primera))
+        if compro is None:
+            for f in lista:
+                senales.setdefault(f["id"], f"Intentó {intentos} veces y no compró: es una venta que se puede recuperar.")
+    return senales
+
+
+def bandeja(limite: int = 500) -> list[dict]:
+    """
+    Lo que va a «Por atender» y a «Fallas del sistema»: todas las que no son leves, más las
+    leves con señal y las que alguien ya tomó (en seguimiento). Cada fila trae cola (atender | sistema), qué hacer y, si aplica, la señal.
+    Las leves comunes no viajan aquí (resumen_leves): eran cientos y tapaban lo urgente.
+    """
+    senales = senales_de_leves()
+    tipos = sorted(atencion.COLA_ATENDER | atencion.COLA_SISTEMA)
+    ids = sorted(senales)
+    donde = (f"i.severidad <> 'leve' OR i.estado = 'en_seguimiento' OR i.tipo IN ({','.join('?' * len(tipos))})"
+             + (f" OR i.id IN ({','.join('?' * len(ids))})" if ids else ""))
+    filas = db.filas_a_dict(db.consultar(_SQL_ABIERTAS.format(donde=donde), (*tipos, *ids, limite)))
+    for f in filas:
+        cola = atencion.cola_de(f["tipo"], f["severidad"])
+        f["senal"] = senales.get(f["id"]) if cola == "leve" else None
+        f["cola"] = "atender" if cola == "leve" else cola
+        f["que_hacer"] = (atencion.QUE_HACER.get(f["tipo"]) or ("Escribirle al cliente" if f["senal"] else None)
+                          or ("Seguir con el cliente" if f["estado"] == "en_seguimiento" else None))
+    return filas
+
+
+def _sql_compro(alias: str = "i") -> str:
+    """1 si esa compra, o ese teléfono ese mismo día, terminó en boleto."""
+    return f"""CASE WHEN EXISTS (
+        SELECT 1 FROM venta v WHERE v.estado = 'emitida' AND (v.booking_id = {alias}.booking_id OR (
+            v.telefono = COALESCE({alias}.telefono, (SELECT s2.telefono FROM sesion_compra s2 WHERE s2.booking_id = {alias}.booking_id))
+            AND v.comprado_en >= {alias}.ocurrido_en AND v.comprado_en < date({alias}.ocurrido_en, '+1 day')))
+    ) THEN 1 ELSE 0 END"""
+
+
+def leves_de_hoy() -> int:
+    """Cuántas leves comunes (sin dinero) van hoy: para la barra de estado de la bandeja."""
+    excluidos = sorted(atencion.COLA_ATENDER | atencion.COLA_SISTEMA)
+    return db.consultar_uno(
+        f"SELECT COUNT(*) FROM incidencia WHERE severidad = 'leve' AND tipo NOT IN ({','.join('?' * len(excluidos))}) "
+        "AND ocurrido_en >= ?", (*excluidos, f"{tiempo.hoy().isoformat()}T00:00:00"))[0]
+
+
+def resumen_leves(dias: int = 14) -> dict:
+    """
+    Pestaña «Sin dinero»: hoy por tipo (y si es más de lo normal), las que vale la pena mirar
+    (señales y ráfagas), los días anteriores y cuántas quedan sin archivar de días ya cerrados.
+    «Normal» = promedio de los 7 días anteriores hasta esta misma hora.
+    """
+    ahora_dt = tiempo.ahora_dt()
+    hoy = ahora_dt.date()
+    hoy0 = f"{hoy.isoformat()}T00:00:00"
+    hora = ahora_dt.strftime("%H:%M:%S")
+    excluidos = sorted(atencion.COLA_ATENDER | atencion.COLA_SISTEMA)
+    fuera = ",".join("?" * len(excluidos))
+    por_tipo = db.filas_a_dict(db.consultar(
+        f"""
+        SELECT i.tipo, COUNT(*) AS n, SUM(i.repeticiones) AS veces, SUM({_sql_compro()}) AS compraron
+        FROM incidencia i
+        WHERE i.severidad = 'leve' AND i.tipo NOT IN ({fuera}) AND i.ocurrido_en >= ?
+        GROUP BY i.tipo ORDER BY n DESC
+        """, (*excluidos, hoy0)))
+    hace7 = f"{(hoy - timedelta(days=7)).isoformat()}T00:00:00"
+    normal = {f["tipo"]: f["n"] / 7 for f in db.consultar(
+        f"""
+        SELECT tipo, COUNT(*) AS n FROM incidencia
+        WHERE severidad = 'leve' AND tipo NOT IN ({fuera}) AND ocurrido_en >= ? AND ocurrido_en < ?
+          AND time(ocurrido_en) <= ?
+        GROUP BY tipo
+        """, (*excluidos, hace7, hoy0, hora))}
+    rafagas = []
+    for f in por_tipo:
+        f["normal"] = round(normal.get(f["tipo"], 0), 1)
+        f["rafaga"] = f["n"] >= 5 and f["n"] >= 3 * max(f["normal"], 1)
+        if f["rafaga"]:
+            rafagas.append({"tipo": f["tipo"], "n": f["n"], "normal": f["normal"]})
+    desde_dias = f"{(hoy - timedelta(days=dias)).isoformat()}T00:00:00"
+    por_dia = db.filas_a_dict(db.consultar(
+        f"""
+        SELECT substr(i.ocurrido_en, 1, 10) AS dia, COUNT(*) AS n, SUM({_sql_compro()}) AS compraron,
+               SUM(CASE WHEN i.estado = 'archivada' THEN 1 ELSE 0 END) AS archivadas,
+               SUM(CASE WHEN i.resuelta = 0 THEN 1 ELSE 0 END) AS abiertas
+        FROM incidencia i
+        WHERE i.severidad = 'leve' AND i.tipo NOT IN ({fuera}) AND i.ocurrido_en >= ? AND i.ocurrido_en < ?
+        GROUP BY dia ORDER BY dia DESC
+        """, (*excluidos, desde_dias, hoy0)))
+    senales = senales_de_leves()
+    ids = sorted(senales)
+    mirar = []
+    if ids:
+        mirar = db.filas_a_dict(db.consultar(_SQL_ABIERTAS.format(donde=f"i.id IN ({','.join('?' * len(ids))})"),
+                                             (*ids, len(ids))))
+        for f in mirar:
+            f["senal"] = senales[f["id"]]
+    pendientes = db.consultar_uno(
+        f"""
+        SELECT COUNT(*) FROM incidencia
+        WHERE resuelta = 0 AND estado = 'abierta' AND severidad = 'leve' AND tipo NOT IN ({fuera}) AND ocurrido_en < ?
+        """, (*excluidos, hoy0))[0] - sum(1 for f in mirar if f["ocurrido_en"] < hoy0)
+    return {"hoy": por_tipo, "rafagas": rafagas, "mirar": mirar, "dias": por_dia,
+            "total_hoy": sum(f["n"] for f in por_tipo), "pendientes_archivar": max(0, pendientes)}
 
 
 def resumen_abiertas() -> dict:
@@ -323,7 +670,7 @@ def fallos_por_hora(horas: int = 24) -> list[dict]:
     filas = db.consultar(
         """
         SELECT strftime('%Y-%m-%dT%H', ocurrido_en) AS hora, COUNT(*) AS n
-        FROM incidencia WHERE ocurrido_en >= ?
+        FROM incidencia WHERE ocurrido_en >= ? AND cierre_auto IS NULL
         GROUP BY hora
         """,
         (desde,),
@@ -571,9 +918,21 @@ def atenciones_de(incidencia_id: int) -> list[dict]:
 
 
 def casos_atendidos(desde: str, hasta: str, *, accion: str | None = None,
-                    resultado: str | None = None, pagina: int = 1, por_pagina: int = 25) -> dict:
-    """Registro de todas las acciones tomadas, paginado, con su incidencia."""
+                    resultado: str | None = None, pagina: int = 1, por_pagina: int = 25,
+                    origen: str | None = None, incidencias: list[int] | None = None) -> dict:
+    """
+    Registro de las acciones tomadas, paginado, con su incidencia. Por defecto solo las del
+    equipo; origen="sistema" muestra las incidencias que el sistema cerro solo (la compra
+    terminó en boleto) para poder revisarlas. `incidencias` (del buscador) limita la tabla a
+    esas incidencias; una lista vacía no encuentra nada.
+    """
     filtros, params = ["a.creado_en BETWEEN ? AND ?"], [desde, hasta]
+    if incidencias is not None:
+        ids = [int(i) for i in incidencias][:MAX_RESULTADOS_BUSQUEDA] or [-1]
+        filtros.append(f"a.incidencia_id IN ({','.join('?' * len(ids))})")
+        params += ids
+    filtros.append("a.atendido_por = ?" if origen == "sistema" else "COALESCE(a.atendido_por, '') <> ?")
+    params.append(atencion.SISTEMA)
     if accion:
         filtros.append("a.accion = ?")
         params.append(accion)
@@ -586,7 +945,7 @@ def casos_atendidos(desde: str, hasta: str, *, accion: str | None = None,
         f"""
         SELECT a.id, a.incidencia_id, a.accion, a.resultado, a.canal_contacto, a.nota,
                a.nro_boleto, a.booking_nuevo, a.venta_id, a.referencia_devolucion,
-               a.monto_devuelto_centimos, a.derivada_a, a.creado_en,
+               a.monto_devuelto_centimos, a.derivada_a, a.atendido_por, a.creado_en,
                i.tipo, i.severidad, i.ocurrido_en, i.estado AS estado_incidencia, i.booking_id
         FROM atencion a JOIN incidencia i ON i.id = a.incidencia_id
         WHERE {donde}
@@ -595,21 +954,25 @@ def casos_atendidos(desde: str, hasta: str, *, accion: str | None = None,
         """, (*params, por_pagina, (pagina - 1) * por_pagina))
     por_accion = db.filas_a_dict(db.consultar(
         "SELECT accion, COUNT(*) AS n FROM atencion WHERE creado_en BETWEEN ? AND ? "
-        "GROUP BY accion ORDER BY n DESC", (desde, hasta)))
+        "AND COALESCE(atendido_por, '') <> ? GROUP BY accion ORDER BY n DESC", (desde, hasta, atencion.SISTEMA)))
     cierre = db.consultar_uno(
         """
         SELECT COUNT(*) AS cerradas,
                AVG((julianday(resuelta_en) - julianday(ocurrido_en)) * 24) AS horas_promedio,
                SUM(CASE WHEN estado = 'derivada' THEN 1 ELSE 0 END) AS derivadas
         FROM incidencia
-        WHERE estado IN ('resuelta', 'derivada') AND resuelta_en BETWEEN ? AND ?
+        WHERE estado IN ('resuelta', 'derivada') AND resuelta_en BETWEEN ? AND ? AND cierre_auto IS NULL
         """, (desde, hasta))
+    solas = db.consultar_uno(
+        "SELECT COUNT(*) AS n FROM incidencia WHERE cierre_auto = 'compra_terminada' AND resuelta_en BETWEEN ? AND ?",
+        (desde, hasta))["n"]
     seguimiento = db.consultar_uno(
         "SELECT COUNT(*) AS n FROM incidencia WHERE estado = 'en_seguimiento'")["n"]
     # Los indicadores describen todo el rango; los filtros solo cambian la tabla.
     en_rango = db.consultar_uno(
         "SELECT COUNT(*) AS n, COALESCE(SUM(monto_devuelto_centimos), 0) AS c "
-        "FROM atencion WHERE creado_en BETWEEN ? AND ?", (desde, hasta))
+        "FROM atencion WHERE creado_en BETWEEN ? AND ? AND COALESCE(atendido_por, '') <> ?",
+        (desde, hasta, atencion.SISTEMA))
     return {
         "total": total, "pagina": pagina, "por_pagina": por_pagina,
         "filas": db.filas_a_dict(filas),
@@ -618,6 +981,7 @@ def casos_atendidos(desde: str, hasta: str, *, accion: str | None = None,
             "acciones": en_rango["n"],
             "cerradas": cierre["cerradas"] or 0,
             "derivadas": cierre["derivadas"] or 0,
+            "cerradas_solas": solas,
             "horas_promedio": round(cierre["horas_promedio"], 1) if cierre["horas_promedio"] is not None else None,
             "en_seguimiento": seguimiento,
             "devuelto_centimos": en_rango["c"],
@@ -660,7 +1024,7 @@ def abandonos(desde: str, hasta: str) -> dict:
         """
         SELECT COALESCE(s.paso_maximo, 'sin_compra') AS paso, i.tipo, i.severidad, COUNT(*) AS n
         FROM incidencia i LEFT JOIN sesion_compra s ON s.booking_id = i.booking_id
-        WHERE i.ocurrido_en BETWEEN ? AND ?
+        WHERE i.ocurrido_en BETWEEN ? AND ? AND i.cierre_auto IS NULL
         GROUP BY paso, i.tipo, i.severidad
         """, (desde, hasta)))
     errores.sort(key=lambda x: (orden.get(x["paso"], 99), -x["n"]))
@@ -834,3 +1198,212 @@ def pasarelas_apagadas() -> dict[str, dict]:
     """Medios de pago apagados desde el panel: {medio: {motivo, apagada_en}}."""
     return {f["medio"]: {"motivo": f["motivo"], "apagada_en": f["apagada_en"]}
             for f in db.consultar("SELECT medio, motivo, apagada_en FROM pasarela_apagada")}
+
+
+def compra_whatsapp_panel() -> dict | None:
+    """
+    El botón de compra de WhatsApp según el panel: {activa, motivo, cambiado_en},
+    o None si el panel nunca lo tocó (entonces vale el .env). Sin @seguro: api_ventas
+    decide qué hacer si la base falla.
+    """
+    f = db.consultar_uno("SELECT valor, motivo, cambiado_en FROM ajuste_panel WHERE clave = 'compra_whatsapp'")
+    return None if f is None else {"activa": f["valor"] == "1", "motivo": f["motivo"], "cambiado_en": f["cambiado_en"]}
+
+
+# ===========================================================================
+#  INCIDENCIAS - pago de la compra y buscador (22/10/2026)
+# ===========================================================================
+
+def pedidos_de_pago(pago: dict | None) -> list[str]:
+    """Todos los pedidos de Niubiz de una compra: el vigente y los de cobros anteriores."""
+    if not pago:
+        return []
+    refs = [pago.get("yupy_transaction_id")]
+    try:
+        refs += json.loads(pago.get("transacciones_anteriores") or "[]")
+    except (TypeError, ValueError):
+        pass
+    pedidos = [str(r)[len("NIUBIZ-"):] for r in refs if str(r or "").startswith("NIUBIZ-")]
+    if pago.get("proveedor") == "niubiz" and pago.get("pedido"):
+        pedidos.insert(0, str(pago["pedido"]))
+    return list(dict.fromkeys(pedidos))
+
+
+def dias_del_pago(pago: dict) -> list[str]:
+    """Días en que pudo pagar: el del cobro y el de su último cambio (y el siguiente si fue cerca de medianoche)."""
+    dias = set()
+    for marca in (pago.get("creado_en"), pago.get("actualizado_en")):
+        if not marca or len(marca) < 10:
+            continue
+        dias.add(marca[:10])
+        if marca[11:16] >= "23:30":
+            dias.add((date.fromisoformat(marca[:10]) + timedelta(days=1)).isoformat())
+    return sorted(dias)[:3]
+
+
+def critica_abierta(booking_id: str) -> int | None:
+    """La incidencia crítica abierta de esta compra (reclamo, cobro sin boleto…), si hay una."""
+    fila = db.consultar_uno("SELECT id FROM incidencia WHERE booking_id = ? AND resuelta = 0 AND severidad = 'critica' "
+                            "ORDER BY id LIMIT 1", (booking_id,))
+    return fila[0] if fila else None
+
+
+def pago_para_panel(booking_id: str | None) -> dict | None:
+    """El cobro de la compra para la ficha, sin tokens de Yupy ni nada de la tarjeta salvo lo resumido."""
+    pago = pago_de_booking(booking_id) if booking_id else None
+    if not pago:
+        return None
+    try:
+        autorizacion = json.loads(pago.get("autorizacion") or "null")
+    except (TypeError, ValueError):
+        autorizacion = None
+    return {
+        "proveedor": pago.get("proveedor") or "yupy",
+        "referencia": pago.get("yupy_transaction_id"),
+        "pedido": pago.get("pedido"),
+        "pedidos": pedidos_de_pago(pago),
+        "monto": pago["monto_centimos"] / 100,
+        "estado": pago.get("estado"),
+        "creado_en": pago.get("creado_en"),
+        "autorizacion": autorizacion if isinstance(autorizacion, dict) else None,
+    }
+
+
+MAX_RESULTADOS_BUSQUEDA = 200
+_RE_ID = re.compile(r"^#?\d{1,7}$")
+# Un pedido de Niubiz siempre tiene 12 dígitos (api_ventas: 10**11 + …): 8 dígitos son un DNI.
+_RE_PEDIDO = re.compile(r"^(?:NIUBIZ-)?(\d{12})$", re.IGNORECASE)
+_RE_DNI = re.compile(r"^\d{8}$")
+_RE_BOOKING = re.compile(r"^[0-9a-f-]{6,64}$", re.IGNORECASE)
+# Correlativo del comprobante como lo da JELAF (BoletoCompleto): serie de boleta o factura y
+# número, a veces con ceros a la izquierda (B001-0045877). Va antes que el booking: "b001-45877"
+# también parece un trozo de booking.
+_RE_BOLETO = re.compile(r"^([BF]\d{3})\s*-\s*(\d{1,10})$", re.IGNORECASE)
+
+
+def interpretar_busqueda(q: str) -> tuple[str, str | int]:
+    """
+    '#274' o '274' → ('id', 274); '275798687692' o 'NIUBIZ-…' → ('pedido', …);
+    '72677853' → ('dni', …); '958 477 812' o '+51958477812' → ('telefono', '51958477812');
+    'B001-45877' → ('boleto', ('B001', 45877)); un trozo de booking → ('booking', …).
+    ValueError si no es nada de eso.
+    DNI y teléfono solo completos (dato personal: nada de fragmentos para recorrer la base).
+    """
+    t = (q or "").strip()
+    if _RE_ID.match(t):
+        return "id", int(t.lstrip("#"))
+    if _RE_DNI.match(t):
+        return "dni", t
+    digitos = re.sub(r"[\s+()-]", "", t)
+    if digitos.isdigit() and ((len(digitos) == 9 and digitos.startswith("9"))
+                              or (len(digitos) == 11 and digitos.startswith("519"))):
+        return "telefono", digitos if len(digitos) == 11 else "51" + digitos
+    m = _RE_PEDIDO.match(t)
+    if m:
+        return "pedido", m.group(1)
+    m = _RE_BOLETO.match(t)
+    if m:
+        return "boleto", (m.group(1).upper(), int(m.group(2)))
+    if _RE_BOOKING.match(t) and re.search(r"[a-f-]", t, re.IGNORECASE):
+        return "booking", t.lower()
+    raise ValueError("Escribe el número de incidencia (#274), un pedido, el boleto (B001-45877), "
+                     "el DNI o el celular completo, o parte del booking.")
+
+
+# Mismo boleto aunque se escriba sin los ceros de JELAF: serie igual y número igual como entero.
+_MISMO_BOLETO_SQL = ("instr({c}, '-') > 0 AND upper(trim(substr({c}, 1, instr({c}, '-') - 1))) = ? "
+                     "AND CAST(trim(substr({c}, instr({c}, '-') + 1)) AS INTEGER) = ?")
+
+
+def venta_de_boleto(serie: str, numero: int) -> dict | None:
+    """
+    La compra del bot que emitió ese boleto, para el buscador del panel: solo lo necesario para
+    reconocerla (ruta, fechas, estado), sin datos del pasajero. None si el bot no lo emitió
+    (p. ej. se vendió en boletería).
+    """
+    fila = db.consultar_uno(
+        f"""
+        SELECT b.nro_boleto, b.asiento, v.booking_id, v.estado, v.origen, v.destino, v.comprado_en, v.sale_en
+        FROM boleto b JOIN venta v ON v.id = b.venta_id
+        WHERE {_MISMO_BOLETO_SQL.format(c="b.nro_boleto")}
+        ORDER BY v.id DESC LIMIT 1
+        """, (serie, numero))
+    if not fila:
+        return None
+    venta = db.fila_a_dict(fila)
+    venta["incidencias"] = db.consultar_uno(
+        "SELECT COUNT(*) FROM incidencia WHERE booking_id = ?", (venta["booking_id"],))[0] if venta["booking_id"] else 0
+    return venta
+
+
+def _bookings_de_pedido(pedido: str) -> list[str]:
+    """Las compras que tuvieron ese pedido: el cobro vigente, uno anterior o el evento de pago."""
+    ref = f"NIUBIZ-{pedido}"
+    filas = db.consultar(
+        """
+        SELECT booking_id FROM pago
+        WHERE pedido = ? OR yupy_transaction_id = ?
+           OR EXISTS (SELECT 1 FROM json_each(COALESCE(transacciones_anteriores, '[]')) WHERE value = ?)
+        UNION
+        SELECT booking_id FROM evento
+        WHERE paso = 'pago_iniciado' AND booking_id IS NOT NULL AND json_extract(detalle, '$.pedido') = ?
+        LIMIT 50
+        """, (pedido, ref, ref, pedido))
+    return [f[0] for f in filas]
+
+
+def buscar_incidencias(q: str | None, desde: str | None = None, hasta: str | None = None, *,
+                       solo_abiertas: bool = False, limite: int = MAX_RESULTADOS_BUSQUEDA) -> list[dict]:
+    """
+    Buscador de la bandeja y de casos atendidos: por número de incidencia, pedido o
+    booking, y/o por fecha en que ocurrió. Con un número busca también entre las
+    cerradas (para el cliente que reclama días después). ValueError si `q` no se entiende.
+    """
+    filtros, params = [], []
+    if q and q.strip():
+        tipo, valor = interpretar_busqueda(q)
+        if tipo == "id":
+            filtros.append("id = ?")
+            params.append(valor)
+        elif tipo == "pedido":
+            bookings = _bookings_de_pedido(str(valor))
+            marcas = ",".join("?" * len(bookings))
+            filtros.append("(json_extract(contexto, '$.pedido') = ? OR json_extract(contexto, '$.referencia_pago') = ?"
+                           + (f" OR booking_id IN ({marcas})" if bookings else "") + ")")
+            params += [valor, f"NIUBIZ-{valor}", *bookings]
+        elif tipo == "telefono":
+            filtros.append("(telefono = ? OR booking_id IN (SELECT booking_id FROM sesion_compra WHERE telefono = ?) "
+                           "OR booking_id IN (SELECT booking_id FROM venta WHERE telefono = ?))")
+            params += [valor, valor, valor]
+        elif tipo == "boleto":
+            serie, numero = valor
+            filtros.append(
+                f"(booking_id IN (SELECT v.booking_id FROM venta v JOIN boleto b ON b.venta_id = v.id "
+                f"WHERE {_MISMO_BOLETO_SQL.format(c='b.nro_boleto')}) "
+                f"OR id IN (SELECT incidencia_id FROM atencion WHERE {_MISMO_BOLETO_SQL.format(c='nro_boleto')}))")
+            params += [serie, numero, serie, numero]
+        elif tipo == "dni":
+            filtros.append("booking_id IN (SELECT v.booking_id FROM venta v JOIN boleto b ON b.venta_id = v.id "
+                           "WHERE b.documento = ?)")
+            params.append(valor)
+        else:
+            filtros.append("lower(booking_id) LIKE ?")
+            params.append(f"%{valor}%")
+    if desde:
+        filtros.append("ocurrido_en >= ?")
+        params.append(desde)
+    if hasta:
+        filtros.append("ocurrido_en <= ?")
+        params.append(hasta)
+    if solo_abiertas:
+        filtros.append("resuelta = 0")
+    donde = " AND ".join(filtros) or "1 = 1"
+    filas = db.consultar(
+        f"""
+        SELECT id, booking_id, telefono, tipo, severidad, mensaje, contexto, ocurrido_en, estado, resuelta,
+               resuelta_en, repeticiones
+        FROM incidencia WHERE {donde}
+        ORDER BY resuelta, CASE severidad WHEN 'critica' THEN 0 WHEN 'grave' THEN 1 ELSE 2 END, ocurrido_en DESC
+        LIMIT ?
+        """, (*params, limite))
+    return db.filas_a_dict(filas)

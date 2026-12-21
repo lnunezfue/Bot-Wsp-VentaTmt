@@ -727,3 +727,24 @@ def test_rutas_v1_peligrosas_ya_no_existen(entorno_venta, cliente, ruta):
     async def escenario():
         return await cliente.post(ruta, json={})
     assert correr(escenario()).status_code == 404
+
+
+def test_el_correo_de_boletos_lleva_copia_oculta_a_la_empresa(entorno_venta, cliente, monkeypatch):
+    # «Que sí o sí se envió»: cada correo al cliente va en copia oculta al buzón de la empresa.
+    from dataclasses import replace
+    monkeypatch.setattr(entorno_venta.api, "CONFIG",
+                        replace(entorno_venta.api.CONFIG, correo_copia_oculta=("tuboleto@ejemplo.com",)))
+    correr(_comprar_con_correo(cliente, entorno_venta))
+    [msg] = entorno_venta.correos_enviados
+    assert msg["To"] == "cliente@ejemplo.com" and msg["Bcc"] == "tuboleto@ejemplo.com"
+
+
+def test_emision_conciliada_tambien_manda_el_correo(entorno_venta, cliente):
+    # Antes esa rama (JELAF emitió pero no respondió) cerraba la venta sin mandar correo: el pasajero
+    # tenía boleto y no recibía nada. Es una de las razones por las que «no todos» llegaban.
+    entorno_venta.jelaf.falla_grabar_venta = "emite_y_cae"
+    correr(_comprar_con_correo(cliente, entorno_venta))
+    assert contar("SELECT COUNT(*) FROM incidencia WHERE tipo='emision_conciliada'") == 1
+    [msg] = entorno_venta.correos_enviados
+    assert msg["To"] == "cliente@ejemplo.com"
+    assert consultas.venta_de_booking(BOOKING)["correo_estado"] == "enviado"

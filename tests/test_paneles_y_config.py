@@ -164,3 +164,88 @@ def test_sin_credenciales_jelaf_no_hay_valor_por_defecto(monkeypatch):
         config.cargar()
     assert "3976" not in open("config.py", encoding="utf-8").read()
     assert os.environ.get("JELAF_PASSWORD") is None
+
+
+# --- Ventas por pasarela (2026-10-21) ------------------------------------------ #
+def _venta_pagada(booking, proveedor, monto, estado="emitida", referencia=None, con_pago=True):
+    if con_pago:
+        assert registro.guardar_pago(booking, f"tx-{booking}" if proveedor != "niubiz" else f"NIUBIZ-{booking}",
+                                     "p", int(monto * 100), ["05"], proveedor=proveedor) is True
+        registro.marcar_pago_usado(booking)
+    assert registro.registrar_venta(
+        booking_id=booking, origen="TACNA", destino="LIMA", monto_total=monto, estado=estado,
+        referencia_pago=referencia, pasajeros=[{"documento": "70000001", "asiento": "05", "precio": monto}],
+    ) is not None
+
+
+def test_ventas_por_pasarela_separa_yupy_y_niubiz(panel):
+    _venta_pagada("b-y1", "yupy", 100)
+    _venta_pagada("b-y2", "yupy", 50)
+    _venta_pagada("b-n1", "niubiz", 70)
+    _venta_pagada("b-n2", "niubiz", 30, estado="cobrada_sin_emitir")      # cobró Niubiz, falta el boleto
+    _venta_pagada("b-sim", "yupy", 999, estado="simulada")                 # no es plata real
+    _venta_pagada("b-anu", "niubiz", 888, estado="anulada")                # anulada: no cuenta
+    d = panel.get("/api/paneles/ventas", headers=CLAVE).json()["pasarelas"]
+    r = {x["pasarela"]: x for x in d["resumen"]}
+    assert set(r) == {"yupy", "niubiz"}                                   # sin 'sin_dato' si no lo hay
+    assert (r["yupy"]["ventas"], r["yupy"]["ingresos"]) == (2, 150.0)
+    assert (r["niubiz"]["ventas"], r["niubiz"]["ingresos"]) == (2, 100.0)
+    assert len(d["por_dia"]) == 1
+    assert d["por_dia"][0]["ventas"] == {"yupy": 2, "niubiz": 2}
+
+
+def test_pasarela_nula_es_yupy_y_sin_fila_de_pago_se_reconoce_por_la_referencia(panel):
+    registro.guardar_pago("b-vieja", "tx-vieja", "p", 4000, ["05"])        # proveedor NULL en bases antiguas
+    db.escribir("UPDATE pago SET proveedor = NULL WHERE booking_id = 'b-vieja'")
+    registro.marcar_pago_usado("b-vieja")
+    registro.registrar_venta(booking_id="b-vieja", origen="A", destino="B", monto_total=40,
+                             pasajeros=[{"documento": "70000002", "asiento": "01", "precio": 40}])
+    _venta_pagada("b-ref-n", "yupy", 20, referencia="NIUBIZ-123", con_pago=False)
+    _venta_pagada("b-ref-y", "yupy", 10, referencia="tx-abc", con_pago=False)
+    _venta_pagada("b-nada", "yupy", 5, con_pago=False)
+    r = {x["pasarela"]: x for x in panel.get("/api/paneles/ventas", headers=CLAVE).json()["pasarelas"]["resumen"]}
+    assert r["yupy"]["ventas"] == 2 and r["niubiz"]["ventas"] == 1 and r["sin_dato"]["ventas"] == 1
+
+
+def test_sin_ventas_igual_muestra_las_dos_pasarelas_en_cero(panel):
+    d = panel.get("/api/paneles/ventas", headers=CLAVE).json()["pasarelas"]
+    assert [(x["pasarela"], x["ventas"]) for x in d["resumen"]] == [("yupy", 0), ("niubiz", 0)]
+    assert d["por_dia"] == []
+
+
+def test_ultimas_ventas_trae_la_pasarela(panel):
+    _venta_pagada("b-u1", "niubiz", 70)
+    _venta_pagada("b-u2", "yupy", 80)
+    ult = {v["monto_total"]: v["pasarela"] for v in panel.get("/api/paneles/ventas", headers=CLAVE).json()["ultimas"]}
+    assert ult == {70.0: "niubiz", 80.0: "yupy"}
+
+
+# --- Copia oculta del correo de boletos (2026-10-22) ----------------------------------------- #
+def _smtp_configurado(monkeypatch, **extra):
+    for k, v in {"SMTP_HOST": "mail.ejemplo.com", "SMTP_USUARIO": "tuboleto@ejemplo.com", "SMTP_PASSWORD": "clave",
+                 **extra}.items():
+        monkeypatch.setenv(k, v)
+
+
+def test_la_copia_oculta_por_defecto_es_el_propio_buzon_de_la_empresa(monkeypatch):
+    _smtp_configurado(monkeypatch)
+    assert config.cargar().correo_copia_oculta == ("tuboleto@ejemplo.com",)
+    monkeypatch.setenv("CORREO_REMITENTE", "ventas@ejemplo.com")
+    assert config.cargar().correo_copia_oculta == ("ventas@ejemplo.com",)
+
+
+def test_la_copia_oculta_se_puede_cambiar_o_apagar(monkeypatch):
+    _smtp_configurado(monkeypatch, CORREO_COPIA_OCULTA="a@ejemplo.com, b@ejemplo.com ,a@ejemplo.com")
+    assert config.cargar().correo_copia_oculta == ("a@ejemplo.com", "b@ejemplo.com")
+    monkeypatch.setenv("CORREO_COPIA_OCULTA", "no")
+    assert config.cargar().correo_copia_oculta == ()
+
+
+def test_una_copia_oculta_mal_escrita_se_avisa_y_no_impide_arrancar(monkeypatch):
+    _smtp_configurado(monkeypatch, CORREO_COPIA_OCULTA="a@ejemplo.com,esto-no-es-un-correo")
+    c = config.cargar()
+    assert c.correo_copia_oculta == ("a@ejemplo.com",) and any("CORREO_COPIA_OCULTA" in a for a in c.avisos)
+
+
+def test_sin_smtp_no_hay_copia_que_enviar():
+    assert config.cargar().correo_copia_oculta == ()

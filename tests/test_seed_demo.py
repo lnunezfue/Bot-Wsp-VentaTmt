@@ -15,7 +15,8 @@ def test_los_datos_de_ejemplo_no_tocan_lo_real_y_se_quitan_completos():
         booking_id="real-0001-abcd", origen="TACNA", destino="LIMA", monto_total=120,
         nro_boleto="B001-1", telefono="51987654321",
         pasajeros=[{"documento": "72677853", "nombres": "Ana", "paterno": "Real", "asiento": "05", "precio": 120}])
-    registro.registrar_incidencia("pool_ocupado", "real", booking_id="real-0001-abcd")
+    # De OTRA compra: si fuera de la misma venta, el sistema la cerraría sola (compra terminada).
+    registro.registrar_incidencia("pool_ocupado", "real", booking_id="real-0002-abcd")
     fidelizacion.crear_codigo("VUELVE10", 10, estado="activo")
     antes = dict(db.consultar_uno("SELECT nombres, total_viajes, total_gastado FROM cliente WHERE documento = '72677853'"))
 

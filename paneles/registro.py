@@ -65,6 +65,9 @@ SEVERIDAD = {
     "pool_ocupado": "leve",
     "pago_rechazado": "leve",
     "sesion_liberada": "leve",
+    # El cliente pagó y le falta algo que hay que hacer por él (2026-10-22, plan de la bandeja).
+    "comprobante_jelaf": "grave",
+    "correo_fallido": "grave",
 }
 
 # Umbrales de segmentacion (dias sin comprar / viajes acumulados).
@@ -297,6 +300,18 @@ def registrar_incidencia(
     severidad: str | None = None,
 ) -> int | None:
     sev = severidad or SEVERIDAD.get(tipo, "leve")
+    # El mismo error de la misma compra (el cliente toca varias veces un asiento ocupado)
+    # es UNA incidencia con contador: antes eran seis filas iguales en la bandeja.
+    if booking_id and tipo in atencion.SE_AGRUPAN:
+        previa = db.consultar_uno(
+            "SELECT id, contexto FROM incidencia WHERE tipo = ? AND booking_id = ? AND resuelta = 0 "
+            "ORDER BY id DESC LIMIT 1", (tipo, booking_id))
+        if previa is not None:
+            db.escribir(
+                "UPDATE incidencia SET repeticiones = repeticiones + 1, contexto = ?, actualizada_en = ? WHERE id = ?",
+                (_json(_unir_contexto(_json_a_dict(previa["contexto"]), contexto)), ahora(), previa["id"]))
+            print(f"[incidencia:{sev}] {tipo} (repetida en #{previa['id']}) - {mensaje}")
+            return previa["id"]
     incidencia_id = db.escribir(
         """
         INSERT INTO incidencia (booking_id, telefono, tipo, severidad, mensaje, contexto, ocurrido_en)
@@ -305,18 +320,435 @@ def registrar_incidencia(
         (booking_id, telefono, tipo, sev, mensaje, _json(contexto), ahora()),
     )
     print(f"[incidencia:{sev}] {tipo} - {mensaje}")
+    if booking_id and (atencion.cierra_con_compra_propia(tipo, sev) or atencion.cierra_con_otra_compra(tipo)):
+        _cerrar_si_superada(incidencia_id)   # p. ej. el cobro abierto de una compra que el cliente ya repitió y terminó
     return incidencia_id
 
 
-def resolver_incidencia(incidencia_id: int, nota: str | None = None) -> dict:
+def _json_a_dict(texto: str | None) -> dict:
+    try:
+        valor = json.loads(texto) if texto else {}
+    except (TypeError, ValueError):
+        return {}
+    return valor if isinstance(valor, dict) else {}
+
+
+def _unir_contexto(base: dict, nuevo: dict | None) -> dict | None:
+    """Suma al contexto de una incidencia agrupada los asientos de la repetición ({"asientos": [...]})."""
+    asientos = list(base.get("asientos") or ([base["asiento"]] if base.get("asiento") else []))
+    nuevo = nuevo or {}
+    for a in [nuevo.get("asiento"), *(nuevo.get("asientos") or [])]:
+        if a and a not in asientos:
+            asientos.append(a)
+    if asientos:
+        base = {**base, "asientos": asientos}
+    return base or None
+
+
+# ---------------------------------------------------------------------------
+# Incidencias que se vuelven innecesarias solas
+# ---------------------------------------------------------------------------
+# Un cliente toca un asiento ocupado, elige otro y termina su compra: la incidencia
+# "asiento ocupado" ya no pide nada, pero seguia en la bandeja. Igual un cobro abierto
+# que el cliente nunca completo porque volvio a empezar y compro. Aqui se cierran con
+# constancia (quien: "Sistema", boleto que lo respalda) y solo cuando hay una venta
+# EMITIDA que lo prueba. Lo que implica dinero cobrado sin boleto nunca se cierra solo
+# (ver atencion.SE_CIERRAN_*).
+
+VENTANA_OTRA_COMPRA_HORAS = 24   # una compra del mismo viaje hasta 24 h despues cuenta como la misma intencion
+
+
+def _compra_que_supera(inc: dict) -> tuple[dict | None, bool]:
+    """(venta emitida que la deja sin objeto | None, ¿es la misma compra?)"""
+    booking_id = inc.get("booking_id")
+    if booking_id and atencion.cierra_con_compra_propia(inc["tipo"], inc["severidad"]):
+        v = db.consultar_uno(
+            "SELECT id, nro_boleto, monto_total FROM venta WHERE booking_id = ? AND estado = 'emitida' "
+            "ORDER BY id LIMIT 1", (booking_id,))
+        if v is not None:
+            return dict(v), True
+    if booking_id and inc["tipo"] in atencion.TIPOS_SIN_PAGO:
+        # B1 (29/10): sin dinero de por medio, cualquier boleto que el cliente compró después
+        # (aunque sea otro viaje) deja la incidencia sin objeto.
+        return _otra_compra_del_cliente(inc), False
+    if booking_id and atencion.cierra_con_otra_compra(inc["tipo"]):
+        return _otra_compra_del_mismo_viaje(inc), False
+    return None, False
+
+
+def _otra_compra_del_cliente(inc: dict) -> dict | None:
+    """El mismo número compró CUALQUIER boleto en otra compra dentro de las 24 h siguientes."""
+    s = db.consultar_uno("SELECT telefono, abierta_en FROM sesion_compra WHERE booking_id = ?", (inc["booking_id"],))
+    telefono = (s["telefono"] if s else None) or inc.get("telefono")
+    if not telefono:
+        return None
+    try:
+        hasta = (datetime.fromisoformat(inc["ocurrido_en"]) + timedelta(hours=VENTANA_OTRA_COMPRA_HORAS)
+                 ).isoformat(timespec="seconds")
+    except ValueError:
+        return None
+    v = db.consultar_uno(
+        """
+        SELECT id, nro_boleto, monto_total, origen, destino FROM venta
+        WHERE telefono = ? AND estado = 'emitida' AND booking_id IS NOT ?
+          AND comprado_en >= ? AND comprado_en <= ?
+        ORDER BY id LIMIT 1
+        """, (telefono, inc["booking_id"], (s["abierta_en"] if s else None) or inc["ocurrido_en"], hasta))
+    return dict(v) if v else None
+
+
+def _otra_compra_del_mismo_viaje(inc: dict) -> dict | None:
+    """
+    El mismo numero de WhatsApp compro el MISMO viaje (origen, destino y salida) en otra compra
+    dentro de las 24 h. El cobro abierto exige ademas el mismo monto.
+    """
+    s = db.consultar_uno(
+        "SELECT telefono, origen, destino, fecha_viaje, hora_viaje, abierta_en FROM sesion_compra WHERE booking_id = ?",
+        (inc["booking_id"],))
+    if s is None:
+        return None
+    telefono = s["telefono"] or inc.get("telefono")
+    sale_en = _timestamp_salida(s["fecha_viaje"], s["hora_viaje"])
+    if not (telefono and s["origen"] and s["destino"] and sale_en):
+        return None
+    monto = None
+    if inc["tipo"] == "pago_sin_confirmar":
+        try:
+            monto = float(_json_a_dict(inc.get("contexto")).get("monto"))
+        except (TypeError, ValueError):
+            return None
+    try:
+        hasta = (datetime.fromisoformat(inc["ocurrido_en"]) + timedelta(hours=VENTANA_OTRA_COMPRA_HORAS)
+                 ).isoformat(timespec="seconds")
+    except ValueError:
+        return None
+    for v in db.consultar(
+        """
+        SELECT id, nro_boleto, monto_total FROM venta
+        WHERE telefono = ? AND estado = 'emitida' AND booking_id IS NOT ?
+          AND origen = ? AND destino = ? AND sale_en = ?
+          AND comprado_en >= ? AND comprado_en <= ?
+        ORDER BY id
+        """, (telefono, inc["booking_id"], s["origen"], s["destino"], sale_en, s["abierta_en"], hasta)):
+        if monto is None or abs(v["monto_total"] - monto) < 0.005:
+            return dict(v)
+    return None
+
+
+def _nota_de_cierre(inc: dict, venta: dict, misma_compra: bool) -> str:
+    boleto = venta.get("nro_boleto") or "sin número"
+    if misma_compra:
+        return (f"Cierre automático: esta misma compra terminó con el boleto {boleto} emitido; "
+                "no queda nada por resolver.")
+    if inc["tipo"] in atencion.TIPOS_SIN_PAGO and venta.get("origen"):
+        return (f"Cierre automático: el cliente compró después ({venta['origen']} → {venta.get('destino')}) y "
+                f"recibió su boleto {boleto}; no queda nada por resolver.")
+    nota = (f"Cierre automático: el cliente volvió a comprar el mismo viaje y recibió su boleto {boleto} "
+            f"(S/ {float(venta.get('monto_total') or 0):.2f}).")
+    if inc["tipo"] == "pago_sin_confirmar":
+        ctx = _json_a_dict(inc.get("contexto"))
+        pasarela = {"niubiz": "Niubiz", "yupy": "Yupy"}.get(ctx.get("proveedor"), "la pasarela")
+        nota += (f" Pedido {ctx.get('pedido') or '—'} ({pasarela}): si en el portal figura cobrado, "
+                 "es un cobro doble y corresponde devolver.")
+    return nota
+
+
+def _cerrar_sola(incidencia_id: int, nota: str, venta: dict, motivo: str) -> bool:
+    t = ahora()
+    with db.transaccion():
+        cambiadas = db.escribir_contando(
+            """
+            UPDATE incidencia SET estado = 'resuelta', resuelta = 1, resuelta_en = ?, nota_resolucion = ?,
+                   actualizada_en = ?, cierre_auto = ?
+            WHERE id = ? AND resuelta = 0 AND estado = 'abierta'
+            """, (t, nota, t, motivo, incidencia_id))
+        if cambiadas != 1:
+            return False      # otra persona la tomo entre tanto: no se pisa
+        db.escribir(
+            """
+            INSERT INTO atencion (incidencia_id, accion, resultado, nota, nro_boleto, venta_id, atendido_por, creado_en)
+            VALUES (?, 'compro_otro', 'resuelta', ?, ?, ?, ?, ?)
+            """, (incidencia_id, nota, venta.get("nro_boleto"), venta["id"], atencion.SISTEMA, t))
+    print(f"[incidencia] #{incidencia_id} cerrada sola: {nota}")
+    return True
+
+
+def _evaluar_cierre(inc: dict) -> bool:
+    venta, misma = _compra_que_supera(inc)
+    return venta is not None and _cerrar_sola(inc["id"], _nota_de_cierre(inc, venta, misma), venta, "compra_terminada")
+
+
+@seguro
+def _cerrar_si_superada(incidencia_id: int) -> bool:
+    inc = db.consultar_uno(
+        "SELECT id, tipo, severidad, booking_id, telefono, contexto, ocurrido_en FROM incidencia "
+        "WHERE id = ? AND resuelta = 0 AND estado = 'abierta'", (incidencia_id,))
+    return bool(inc) and _evaluar_cierre(dict(inc))
+
+
+@seguro
+def cerrar_superadas(booking_id: str | None = None, telefono: str | None = None) -> int:
+    """
+    Cierra las incidencias abiertas que una venta emitida ya dejo sin objeto. Con booking_id o
+    telefono mira solo lo de esa compra o ese numero (se llama al emitir una venta); sin nada,
+    barre todas (arranque y cada pocos minutos). Devuelve cuantas cerro.
+    """
+    tipos = tuple(sorted(atencion.SE_CIERRAN_CON_COMPRA_PROPIA | atencion.SE_CIERRAN_CON_OTRA_COMPRA))
+    donde, params = "", []
+    if booking_id or telefono:
+        partes = []
+        if booking_id:
+            partes.append("booking_id = ?")
+            params.append(booking_id)
+        if telefono:
+            partes += ["telefono = ?", "booking_id IN (SELECT booking_id FROM sesion_compra WHERE telefono = ?)"]
+            params += [telefono, telefono]
+        donde = f" AND ({' OR '.join(partes)})"
+    filas = db.consultar(
+        f"""
+        SELECT id, tipo, severidad, booking_id, telefono, contexto, ocurrido_en FROM incidencia
+        WHERE resuelta = 0 AND estado = 'abierta' AND booking_id IS NOT NULL
+          AND tipo IN ({",".join("?" * len(tipos))}){donde}
+        ORDER BY id
+        """, (*tipos, *params))
+    cerradas = 0
+    for f in filas:
+        try:
+            cerradas += 1 if _evaluar_cierre(dict(f)) else 0
+        except Exception as e:     # una fila rara no impide revisar las demas
+            print(f"[paneles] no se pudo revisar la incidencia #{f['id']}: {type(e).__name__}: {e}")
+    return cerradas
+
+
+@seguro
+def agrupar_repetidas() -> int:
+    """
+    Junta las incidencias iguales (mismo tipo y misma compra) que quedaron sueltas antes de que
+    existiera el contador: deja la primera con el total y cierra las demas como «repetida».
+    Solo las que nadie tomo (estado 'abierta'). Devuelve cuantas cerro.
+    """
+    tipos = tuple(sorted(atencion.SE_AGRUPAN))
+    grupos = db.consultar(
+        f"""
+        SELECT tipo, booking_id FROM incidencia
+        WHERE resuelta = 0 AND estado = 'abierta' AND booking_id IS NOT NULL
+          AND tipo IN ({",".join("?" * len(tipos))})
+        GROUP BY tipo, booking_id HAVING COUNT(*) > 1
+        """, tipos)
+    cerradas = 0
+    for g in grupos:
+        filas = db.consultar(
+            "SELECT id, contexto, repeticiones FROM incidencia WHERE tipo = ? AND booking_id = ? "
+            "AND resuelta = 0 AND estado = 'abierta' ORDER BY id", (g["tipo"], g["booking_id"]))
+        if len(filas) < 2:
+            continue
+        principal, otras = filas[0], filas[1:]
+        contexto = _json_a_dict(principal["contexto"])
+        for o in otras:
+            contexto = _unir_contexto(contexto, _json_a_dict(o["contexto"])) or {}
+        t = ahora()
+        with db.transaccion():
+            db.escribir(
+                "UPDATE incidencia SET repeticiones = ?, contexto = ?, actualizada_en = ? WHERE id = ?",
+                (sum(f["repeticiones"] or 1 for f in filas), _json(contexto or None), t, principal["id"]))
+            for o in otras:
+                cerradas += db.escribir_contando(
+                    """
+                    UPDATE incidencia SET estado = 'resuelta', resuelta = 1, resuelta_en = ?, nota_resolucion = ?,
+                           actualizada_en = ?, cierre_auto = 'repetida'
+                    WHERE id = ? AND resuelta = 0 AND estado = 'abierta'
+                    """, (t, f"Repetida: agrupada en #{principal['id']}.", t, o["id"]))
+    return cerradas
+
+
+# Archivado de leves (2026-10-22, plan de la bandeja §2): las leves sin dinero de un día ya
+# cerrado salen solas de la bandeja (estado «archivada»; se siguen pudiendo buscar). Las que
+# tienen una señal (consultas.senales_de_leves) y las que alguien tomó (en seguimiento) no.
+# El barrido solo mira los últimos días: el atraso viejo lo archiva una persona desde el panel.
+# B3 (29/10): ya no espera al fin del día: a las HORAS_ARCHIVO_LEVES, si la compra ya terminó
+# (no sigue en curso), la leve sale de la bandeja.
+DIAS_ARCHIVO_AUTOMATICO = 3
+HORAS_ARCHIVO_LEVES = 2
+NOTA_ARCHIVO = "Archivada sola: leve sin dinero y la compra ya terminó."
+
+
+def archivar_leves(antes_de: str, desde: str | None = None, *, solo_terminadas: bool = False) -> int:
+    """
+    Archiva las leves abiertas ocurridas en [desde, antes_de). Con solo_terminadas, deja las de
+    compras que siguen en curso (el cliente todavía está comprando). Devuelve cuántas.
+    """
+    from . import consultas   # aquí: consultas importa este módulo
+    senales = consultas.senales_de_leves()
+    en_curso = (" AND (booking_id IS NULL OR NOT EXISTS (SELECT 1 FROM sesion_compra s "
+                "WHERE s.booking_id = incidencia.booking_id AND s.estado = 'en_curso'))") if solo_terminadas else ""
+    filas = db.consultar(
+        "SELECT id, tipo, severidad FROM incidencia WHERE resuelta = 0 AND estado = 'abierta' AND severidad = 'leve' "
+        "AND ocurrido_en < ? AND ocurrido_en >= ?" + en_curso, (antes_de, desde or ""))
+    ids = [f["id"] for f in filas if atencion.cola_de(f["tipo"], f["severidad"]) == "leve" and f["id"] not in senales]
+    archivadas, t = 0, ahora()
+    for i in range(0, len(ids), 400):
+        grupo = ids[i:i + 400]
+        archivadas += db.escribir_contando(
+            f"""
+            UPDATE incidencia SET estado = 'archivada', resuelta = 1, resuelta_en = ?, nota_resolucion = ?,
+                   actualizada_en = ?, cierre_auto = 'archivada'
+            WHERE id IN ({",".join("?" * len(grupo))}) AND resuelta = 0 AND estado = 'abierta'
+            """, (t, NOTA_ARCHIVO, t, *grupo))
+    return archivadas
+
+
+def archivar_leves_recientes() -> int:
+    ahora_dt = tiempo.ahora_dt()
+    hoy = ahora_dt.date()
+    hace = (ahora_dt - timedelta(hours=HORAS_ARCHIVO_LEVES)).isoformat(timespec="seconds")
+    return archivar_leves(hace, f"{(hoy - timedelta(days=DIAS_ARCHIVO_AUTOMATICO)).isoformat()}T00:00:00",
+                          solo_terminadas=True)
+
+
+@seguro
+def trasladar_incidencia(incidencia_id: int, a_id: int, nota: str) -> bool:
+    """
+    Cierra una incidencia porque su asunto sigue en otra (p. ej. el reclamo «ya pagué» cuando
+    Niubiz confirmó el pago y se abrió «cobrado sin boleto»): mismo dinero, una sola alerta.
+    No es una solución: la otra sigue abierta y la nota dice cuál es.
+    """
+    t = ahora()
+    return db.escribir_contando(
+        """
+        UPDATE incidencia SET estado = 'resuelta', resuelta = 1, resuelta_en = ?, nota_resolucion = ?,
+               actualizada_en = ?, cierre_auto = 'trasladada'
+        WHERE id = ? AND resuelta = 0
+        """, (t, f"{nota} Sigue en la incidencia #{a_id}.", t, incidencia_id)) == 1
+
+
+def cerrar_grupo_sistema(tipo: str, accion: str, nota: str, derivada_a: str | None = None,
+                         quien: str | None = None) -> int:
+    """
+    «Ya funciona» o «Derivar» para TODAS las abiertas de una falla del sistema (cola sistema):
+    una atención por incidencia, con la misma nota. Devuelve cuántas se atendieron.
+    """
+    if tipo not in atencion.COLA_SISTEMA:
+        raise ValueError("Solo las fallas del sistema se cierran en grupo.")
+    if accion not in ("ya_funciona", "derivar"):
+        raise ValueError("Acción desconocida.")
+    hechas = 0
+    for f in db.consultar("SELECT id, severidad FROM incidencia WHERE tipo = ? AND resuelta = 0 ORDER BY id", (tipo,)):
+        if accion == "derivar":
+            acc = "derivar"
+        else:
+            acc = "sin_accion" if "sin_accion" in atencion.acciones_para(tipo, f["severidad"]) else "otra"
+        try:
+            registrar_atencion(f["id"], acc, {"nota": nota, "derivada_a": derivada_a, "atendido_por": quien})
+            hechas += 1
+        except IncidenciaCerrada:
+            continue   # la cerró otra persona mientras tanto
+    return hechas
+
+
+def _critica_cerrada(booking_id: str):
+    """La última crítica cerrada de la compra (no las trasladadas) y la acción con que se cerró."""
+    return db.consultar_uno(
+        """
+        SELECT i.id, (SELECT a.accion FROM atencion a WHERE a.incidencia_id = i.id ORDER BY a.id DESC LIMIT 1) AS accion,
+               (SELECT a.nro_boleto FROM atencion a WHERE a.incidencia_id = i.id AND a.nro_boleto IS NOT NULL
+                ORDER BY a.id DESC LIMIT 1) AS nro_boleto
+        FROM incidencia i
+        WHERE i.booking_id = ? AND i.severidad = 'critica' AND i.resuelta = 1 AND COALESCE(i.cierre_auto, '') <> 'trasladada'
+        ORDER BY i.id DESC LIMIT 1
+        """, (booking_id,))
+
+
+def _dejar_sin_objeto(ids: list[int], critica: dict) -> int:
+    accion = atencion.ACCIONES.get(critica["accion"] or "", (None, None))[1]
+    nota = (f"Sin objeto: la alerta crítica #{critica['id']} de esta misma compra ya se atendió"
+            + (f" ({accion.lower()}" + (f" {critica['nro_boleto']}" if critica["nro_boleto"] else "") + ")." if accion else "."))
+    t = ahora()
+    return db.escribir_contando(
+        f"""
+        UPDATE incidencia SET estado = 'resuelta', resuelta = 1, resuelta_en = ?, nota_resolucion = ?,
+               actualizada_en = ?, cierre_auto = 'superada'
+        WHERE id IN ({",".join("?" * len(ids))}) AND resuelta = 0 AND estado = 'abierta'
+        """, (t, nota, t, *ids))
+
+
+@seguro
+def ordenar_leves_por_compra(booking_id: str | None = None) -> dict:
+    """
+    Una compra, una alerta (29/10; en producción: #376 leve con Niubiz «pagado», #363 con su
+    reclamo ya cerrado). Para las leves abiertas de una compra sin boleto:
+      - si la compra tiene una crítica abierta, se trasladan a ella;
+      - si Niubiz dijo que el cliente pagó, suben a una crítica «cobrado sin emitir», salvo que
+        una crítica cerrada ya haya resuelto el dinero (atencion.RESUELVEN_DINERO: boleto,
+        devolución, otra compra o derivada);
+      - si no, y una crítica de la compra ya se atendió, quedan sin objeto («superada»).
+    Solo usa lo guardado (no consulta Niubiz) y no emite nada. Las que alguien tomó no se tocan.
+    """
+    from . import consultas   # aquí: consultas importa este módulo
+    donde, params = ("AND i.booking_id = ?", (booking_id,)) if booking_id else ("", ())
+    filas = db.consultar(
+        f"""
+        SELECT i.id, i.booking_id, COALESCE(i.telefono, s.telefono) AS tel FROM incidencia i
+        LEFT JOIN sesion_compra s ON s.booking_id = i.booking_id
+        WHERE i.resuelta = 0 AND i.estado = 'abierta' AND i.severidad = 'leve' AND i.booking_id IS NOT NULL {donde}
+          AND NOT EXISTS (SELECT 1 FROM venta v WHERE v.booking_id = i.booking_id AND v.estado = 'emitida')
+        ORDER BY i.id
+        """, params)
+    por_compra: dict[str, list] = {}
+    for f in filas:
+        por_compra.setdefault(f["booking_id"], []).append(f)
+    escaladas = unidas = 0
+    veredictos = consultas.veredictos_niubiz() if por_compra else {}
+    for booking, leves in por_compra.items():
+        ids = [f["id"] for f in leves]
+        pagado = veredictos.get(booking) in atencion.VEREDICTOS_PAGADO
+        abierta = consultas.critica_abierta(booking)
+        if abierta is None and pagado:
+            cerrada = _critica_cerrada(booking)
+            if cerrada is None or not consultas.dinero_resuelto(booking):
+                pago = consultas.pago_de_booking(booking) or {}
+                aviso = (f" Ojo: la alerta #{cerrada['id']} de esta compra se cerró sin registrar boleto ni devolución."
+                         if cerrada is not None else "")
+                abierta = registrar_incidencia(
+                    "cobrado_sin_emitir",
+                    "Niubiz confirma que el cliente pagó (consultado desde el panel) y la compra no tiene boleto: "
+                    "emitir a mano en JELAF o devolver, y avisarle." + aviso,
+                    booking_id=booking, telefono=next((f["tel"] for f in leves if f["tel"]), None),
+                    contexto={"referencia_pago": pago.get("referencia"), "veredicto_niubiz": veredictos.get(booking),
+                              "leves": ids})
+                escaladas += 1 if abierta else 0
+        if abierta:
+            nota = "Niubiz confirma que el cliente pagó." if pagado else "La compra ya tiene una alerta crítica abierta."
+            unidas += sum(1 for i in ids if trasladar_incidencia(i, abierta, nota))
+            continue
+        cerrada = _critica_cerrada(booking)
+        if cerrada is not None:
+            unidas += _dejar_sin_objeto(ids, dict(cerrada))
+    return {"escaladas": escaladas, "unidas": unidas}
+
+
+@seguro
+def barrido_de_incidencias() -> dict:
+    """
+    Mantenimiento de la bandeja: agrupa las repetidas, cierra las que ya no tienen objeto, junta
+    las leves con la alerta crítica de su compra (o las sube si Niubiz dijo que pagó) y archiva
+    las leves de compras terminadas.
+    """
+    agrupadas, cerradas = agrupar_repetidas() or 0, cerrar_superadas() or 0
+    orden = ordenar_leves_por_compra() or {}
+    return {"agrupadas": agrupadas, "cerradas": cerradas, "escaladas": orden.get("escaladas", 0),
+            "unidas": orden.get("unidas", 0), "archivadas": archivar_leves_recientes() or 0}
+
+
+def resolver_incidencia(incidencia_id: int, nota: str | None = None, quien: str | None = None) -> dict:
     """Cierre rapido con nota (endpoint heredado /resolver). Queda como atencion 'otra'."""
-    return registrar_atencion(incidencia_id, "otra", {"nota": nota or "Resuelta desde el panel"})
+    return registrar_atencion(incidencia_id, "otra", {"nota": nota or "Resuelta desde el panel", "atendido_por": quien})
 
 
-def derivar_incidencia(incidencia_id: int, motivo: str, derivada_a: str | None = None) -> dict:
+def derivar_incidencia(incidencia_id: int, motivo: str, derivada_a: str | None = None,
+                       quien: str | None = None) -> dict:
     """Endpoint heredado /derivar. Queda como atencion 'derivar'."""
     return registrar_atencion(incidencia_id, "derivar",
-                              {"nota": motivo, "derivada_a": derivada_a or "Sin indicar"})
+                              {"nota": motivo, "derivada_a": derivada_a or "Sin indicar", "atendido_por": quien})
 
 
 class IncidenciaCerrada(Exception):
@@ -351,7 +783,7 @@ def registrar_atencion(incidencia_id: int, accion: str, datos: dict) -> dict:
     (accion invalida, faltan datos, ya cerrada) tiene que llegar a quien atiende.
     Lanza LookupError, IncidenciaCerrada o ValueError.
     """
-    inc = db.consultar_uno("SELECT id, tipo, severidad, estado FROM incidencia WHERE id = ?",
+    inc = db.consultar_uno("SELECT id, tipo, severidad, estado, booking_id FROM incidencia WHERE id = ?",
                            (incidencia_id,))
     if inc is None:
         raise LookupError("Incidencia no encontrada.")
@@ -386,6 +818,8 @@ def registrar_atencion(incidencia_id: int, accion: str, datos: dict) -> dict:
                 """,
                 (resultado, t, atencion.resumen(accion, datos), t, incidencia_id),
             )
+    if inc["severidad"] == "critica" and resultado != "en_seguimiento" and inc["booking_id"]:
+        ordenar_leves_por_compra(inc["booking_id"])   # sus leves quedan sin objeto (@seguro: no tumba la atención)
     return {"id": atencion_id, "resultado": resultado, "venta_vinculada": venta_id is not None}
 
 
@@ -420,6 +854,7 @@ def registrar_venta(
     correo: str | None = None,
     embarque_lugar: str | None = None,
     embarque_hora: str | None = None,
+    arribo_lugar: str | None = None,
 ) -> int | None:
     """
     Guarda una venta cerrada con todos sus boletos y actualiza la ficha de
@@ -443,8 +878,8 @@ def registrar_venta(
                 monto_bruto, monto_descuento, monto_total, codigo_descuento,
                 medio_pago, referencia_pago, estado,
                 comprobante, ruc_cliente, razon_social, direccion_fiscal,
-                correo, embarque_lugar, embarque_hora, correo_estado
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                correo, embarque_lugar, embarque_hora, arribo_lugar, correo_estado
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 booking_id, nro_boleto, telefono, origen, destino, servicio, placa_bus,
@@ -453,7 +888,7 @@ def registrar_venta(
                 monto_descuento, monto_total, codigo_descuento,
                 medio_pago, referencia_pago, estado,
                 comprobante, ruc_cliente, razon_social, direccion_fiscal,
-                correo, embarque_lugar, embarque_hora,
+                correo, embarque_lugar, embarque_hora, arribo_lugar,
                 "pendiente" if correo and estado == "emitida" else None,
             ),
         )
@@ -502,6 +937,9 @@ def registrar_venta(
         # Reglas de bono por boletos o gasto acumulado. Va aparte con su propio
         # @seguro: si falla, la venta ya quedo registrada igual.
         bonos_por_venta([p["documento"] for p in pasajeros if p.get("documento")])
+        # Las incidencias de esta compra (asiento ocupado, cobro abierto...) y las del mismo
+        # cliente para este viaje ya no tienen objeto: se cierran con constancia.
+        cerrar_superadas(booking_id=booking_id, telefono=telefono)
 
     return venta_id
 
@@ -727,13 +1165,39 @@ def marcar_pago_usado(booking_id: str) -> None:
 
 @seguro
 def marcar_correo(venta_id: int, estado: str, motivo: str | None = None, *,
-                  correo: str | None = None, reenvio: bool = False) -> None:
-    """Estado del correo con los boletos de una venta (pendiente | enviado | fallido)."""
+                  correo: str | None = None, reenvio: bool = False, message_id: str | None = None) -> None:
+    """
+    Estado del correo con los boletos de una venta (pendiente | enviado | fallido).
+    «enviado» guarda la hora y el Message-ID: prueba que nuestro servidor lo entregó.
+    """
+    enviado = estado == "enviado"
     db.escribir(
         "UPDATE venta SET correo_estado = ?, correo_motivo = ?, correo = COALESCE(?, correo), "
-        "correo_reenvios = correo_reenvios + ? WHERE id = ?",
-        (estado, motivo, correo, 1 if reenvio else 0, venta_id),
+        "correo_reenvios = correo_reenvios + ?, "
+        "correo_enviado_en = CASE WHEN ? THEN ? ELSE correo_enviado_en END, "
+        "correo_message_id = CASE WHEN ? THEN ? ELSE correo_message_id END WHERE id = ?",
+        (estado, motivo, correo, 1 if reenvio else 0, enviado, ahora(), enviado, message_id, venta_id),
     )
+
+
+@seguro
+def punto_elegido(booking_id: str) -> dict | None:
+    """El embarque y el arribo que eligió el cliente en esta compra, si eligió."""
+    fila = db.consultar_uno("SELECT detalle FROM evento WHERE booking_id = ? AND paso = 'punto_elegido' "
+                            "ORDER BY id DESC LIMIT 1", (booking_id,))
+    return _json_a_dict(fila["detalle"]) if fila else None
+
+
+@seguro
+def registrar_consulta_niubiz(booking_id: str, estado: str, titulo: str) -> None:
+    """Deja en la bitácora lo que dijo Niubiz al consultarlo desde el panel (solo si cambió) y reordena sus leves."""
+    ultima = db.consultar_uno(
+        "SELECT detalle FROM evento WHERE booking_id = ? AND paso = 'niubiz_consultado' "
+        "ORDER BY id DESC LIMIT 1", (booking_id,))
+    if not (ultima and _json_a_dict(ultima["detalle"]).get("estado") == estado):
+        registrar_evento("niubiz_consultado", booking_id=booking_id, detalle={"estado": estado, "resultado": titulo})
+    # Si dijo «pagado», la leve de esa compra sube a crítica en este momento (29/10, caso #376).
+    ordenar_leves_por_compra(booking_id)
 
 
 @seguro
@@ -983,3 +1447,16 @@ def fijar_pasarela(medio: str, activa: bool, motivo: str | None = None) -> None:
             """INSERT INTO pasarela_apagada (medio, motivo, apagada_en) VALUES (?, ?, ?)
                ON CONFLICT(medio) DO UPDATE SET motivo = excluded.motivo""",
             (medio, motivo, ahora()))
+
+
+def fijar_compra_whatsapp(activa: bool, motivo: str | None = None) -> None:
+    """
+    Enciende o apaga el botón "COMPRAR PASAJE" del mensaje de WhatsApp desde el
+    panel de Administración. Manda sobre COMPRA_WHATSAPP_ACTIVA del .env.
+    El motivo solo se guarda al apagar.
+    """
+    db.escribir(
+        """INSERT INTO ajuste_panel (clave, valor, motivo, cambiado_en) VALUES ('compra_whatsapp', ?, ?, ?)
+           ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor, motivo = excluded.motivo,
+                                            cambiado_en = excluded.cambiado_en""",
+        ("1" if activa else "0", None if activa else motivo, ahora()))

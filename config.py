@@ -32,6 +32,9 @@ load_dotenv()
 log = logging.getLogger("tmt.config")
 
 
+_CORREO_VALIDO = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}$")
+
+
 class ConfiguracionInvalida(RuntimeError):
     """Falta una variable obligatoria para el entorno actual."""
 
@@ -119,6 +122,11 @@ class Config:
     # Términos y condiciones que el cliente acepta por WhatsApp antes de comprar.
     url_terminos: str = ""
 
+    # Pausa de la compra por WhatsApp (2026-10-20, por trámites con Niubiz): con
+    # COMPRA_WHATSAPP_ACTIVA=0 el mensaje de bienvenida sale SIN el botón
+    # "COMPRAR PASAJE" y solo ofrece al asesor humano. Defecto: activa.
+    compra_whatsapp_activa: bool = True
+
     # Lista blanca de la etapa de prueba: si tiene números, el bot solo atiende
     # esos (los demás se ignoran sin responder). Vacía = atiende a todos. Vive
     # en el .env y no en el código: son teléfonos de personas y el repo puede ser público.
@@ -135,8 +143,21 @@ class Config:
     smtp_password: str = ""
     correo_remitente: str = ""
     correo_nombre_remitente: str = "Transportes Moquegua Turismo"
+    # Copia oculta (BCC) de cada correo de boletos al buzón de la empresa, para comprobar que SÍ salió.
+    # Por defecto, el propio remitente; CORREO_COPIA_OCULTA=otra@x.com,otra2@x.com cambia la lista,
+    # y CORREO_COPIA_OCULTA=no la apaga.
+    correo_copia_oculta: tuple[str, ...] = ()
+    # Dominios a los que por ahora NO se mandan boletos (ver _dominios_bloqueados).
+    correo_dominios_bloqueados: tuple[str, ...] = ()
     # El correo del comprador es obligatorio para pagar (defecto: sí en producción).
     exigir_correo: bool = False
+    # Verificación del correo antes de aceptarlo (validar_correo.py): consulta DNS (¿el dominio recibe
+    # correo?) y, con clave, ZeroBounce. Defecto: DNS sí en producción; ZeroBounce apagado.
+    correo_verificar_dns: bool = False
+    correo_verificador_clave: str = ""
+    # Emisión masiva desde Excel (/beta/masivo/): emite comprobantes reales en
+    # lote. Sin clave (o con una corta) queda APAGADA, también en desarrollo.
+    masivo_token: str = ""
 
     avisos: list[str] = field(default_factory=list)
 
@@ -150,6 +171,42 @@ class Config:
 
 
 MAX_CUENTAS_JELAF = 50
+
+# Hotmail, Outlook, Live y MSN son el mismo servicio de Microsoft (mismo filtro de entrada).
+_DOMINIOS_BLOQUEADOS_DEFECTO = ["hotmail", "outlook", "live", "msn.com"]
+
+
+def _dominios_bloqueados(avisos: list[str]) -> tuple[str, ...]:
+    """
+    Decisión de la empresa (2026-11-07), temporal: los envíos a Hotmail/Outlook llevaron a la
+    suspensión del buzón remitente, así que esas direcciones no se aceptan. CORREO_DOMINIOS_BLOQUEADOS
+    cambia la lista (separada por comas; "hotmail" vale con cualquier terminación, "msn.com" exacto)
+    y "no" la apaga, sin tocar el código.
+    """
+    crudo = _texto("CORREO_DOMINIOS_BLOQUEADOS")
+    if crudo.lower() in ("no", "0", "off", "false", "ninguno", "ninguna"):
+        return ()
+    dominios = tuple(dict.fromkeys(d.lower() for d in _lista("CORREO_DOMINIOS_BLOQUEADOS",
+                                                             _DOMINIOS_BLOQUEADOS_DEFECTO)))
+    if dominios:
+        avisos.append(f"CORREO_DOMINIOS_BLOQUEADOS: no se aceptan correos de {', '.join(dominios)}.")
+    return dominios
+
+
+def _copia_oculta(remitente: str, avisos: list[str]) -> tuple[str, ...]:
+    """
+    A quién va la copia oculta de cada correo de boletos: CORREO_COPIA_OCULTA (varias, separadas
+    por coma), "no" para apagarla, o —sin la variable— el propio remitente (el buzón de la empresa).
+    Una dirección mal escrita se avisa y se descarta; nunca impide arrancar.
+    """
+    crudo = _texto("CORREO_COPIA_OCULTA")
+    if crudo.lower() in ("no", "0", "off", "false", "ninguna"):
+        return ()
+    candidatas = _lista("CORREO_COPIA_OCULTA", [remitente] if remitente else [])
+    validas = tuple(dict.fromkeys(c for c in candidatas if _CORREO_VALIDO.match(c)))
+    if len(validas) < len(candidatas):
+        avisos.append("CORREO_COPIA_OCULTA: hay una dirección que no parece un correo; se ignoró.")
+    return validas
 
 
 def _credenciales_jelaf() -> tuple[list[tuple[str, str]], str | None]:
@@ -237,10 +294,24 @@ def cargar(exigir_jelaf: bool = True) -> Config:
     whatsapp_token = secreto("WHATSAPP_TOKEN", "no se podrá enviar el botón de compra")
     phone_id = secreto("PHONE_NUMBER_ID", "no se podrá enviar el botón de compra")
     paneles_token = secreto("PANELES_TOKEN", "el tablero /paneles/ queda ABIERTO sin clave")
+    masivo_token = _texto("MASIVO_TOKEN")
+    if masivo_token and len(masivo_token) < 24:
+        avisos.append("MASIVO_TOKEN es muy corto (mínimo 24 caracteres): la emisión masiva queda APAGADA.")
+        masivo_token = ""
+    elif not masivo_token:
+        avisos.append("MASIVO_TOKEN no está definido: la emisión masiva (/masivo/) queda APAGADA.")
     # No impiden arrancar (no protegen la venta): sin ellas el panel solo no deja cambiar nada.
-    for nombre, que in (("PANELES_CLAVE_CIUDADES", "ciudades"), ("PANELES_CLAVE_PASARELAS", "pasarelas de pago")):
+    for nombre, que in (("PANELES_CLAVE_CIUDADES", "ciudades"), ("PANELES_CLAVE_PASARELAS", "pasarelas de pago"),
+                        ("PANELES_CLAVE_USUARIOS", "usuarios del panel")):
         if not _texto(nombre):
-            avisos.append(f"{nombre} no está definido: el panel de Administración no dejará activar ni desactivar {que}.")
+            avisos.append(f"{nombre} no está definido: el panel de Administración no dejará activar ni desactivar {que}."
+                          if nombre != "PANELES_CLAVE_USUARIOS" else
+                          f"{nombre} no está definido: el panel no dejará crear ni cambiar {que}.")
+    # Claves cortas se adivinan: aviso (no impide arrancar). Sirve `python -c "import secrets; print(secrets.token_urlsafe(24))"`.
+    for nombre in ("PANELES_TOKEN", "PANELES_CLAVE_CIUDADES", "PANELES_CLAVE_PASARELAS", "PANELES_CLAVE_USUARIOS"):
+        valor = _texto(nombre)
+        if valor and len(valor) < 16:
+            avisos.append(f"{nombre} tiene menos de 16 caracteres: usa una clave larga y aleatoria (se adivina con facilidad).")
     yupy_webhook_secret = _texto("YUPY_WEBHOOK_SECRET")
     if yupy_id and not yupy_webhook_secret:
         avisos.append("YUPY_WEBHOOK_SECRET no está definido: el webhook de Yupy responderá 503 (YUPY Admin → Webhooks).")
@@ -309,6 +380,7 @@ def cargar(exigir_jelaf: bool = True) -> Config:
     correo_remitente = _texto("CORREO_REMITENTE") or smtp_usuario
     if not (smtp_host and smtp_usuario and _texto("SMTP_PASSWORD") and correo_remitente):
         avisos.append("SMTP_HOST/SMTP_USUARIO/SMTP_PASSWORD sin definir: los boletos NO se enviarán por correo.")
+    copia_oculta = _copia_oculta(correo_remitente, avisos)
 
     cors_defecto = [] if prod else ["http://localhost:5500", "http://127.0.0.1:5500"]
     return Config(
@@ -334,6 +406,7 @@ def cargar(exigir_jelaf: bool = True) -> Config:
         # S3: en producción solo inicia una venta quien llegó por el enlace de WhatsApp.
         exigir_contacto=_bool("EXIGIR_CONTACTO", prod),
         paneles_token=paneles_token,
+        masivo_token=masivo_token,
         duracion_maxima_seleccion_segundos=_entero("DURACION_MAXIMA_SELECCION_SEGUNDOS", 20 * 60),
         yupy_api=yupy_api,
         niubiz_base_url=niubiz_base,
@@ -344,6 +417,7 @@ def cargar(exigir_jelaf: bool = True) -> Config:
         niubiz_sesion_segundos=_entero("NIUBIZ_SESION_SEGUNDOS", 900),
         # /terminos daba 404 (comprobado 2026-10-12); la página completa es terminos-pasajes.html.
         url_terminos=_texto("URL_TERMINOS") or "https://transportesmoquegua.com/terminos-pasajes.html",
+        compra_whatsapp_activa=_bool("COMPRA_WHATSAPP_ACTIVA", True),
         yupy_permitir_simulacion=_bool("YUPY_PERMITIR_SIMULACION", False),
         yupy_webhook_secret=yupy_webhook_secret,
         whatsapp_numeros_permitidos=permitidos,
@@ -354,7 +428,11 @@ def cargar(exigir_jelaf: bool = True) -> Config:
         smtp_password=_texto("SMTP_PASSWORD"),
         correo_remitente=correo_remitente,
         correo_nombre_remitente=_texto("CORREO_NOMBRE_REMITENTE") or "Transportes Moquegua Turismo",
+        correo_copia_oculta=copia_oculta,
+        correo_dominios_bloqueados=_dominios_bloqueados(avisos),
         exigir_correo=_bool("EXIGIR_CORREO", prod),
+        correo_verificar_dns=_bool("CORREO_VERIFICAR_DNS", prod),
+        correo_verificador_clave=_texto("CORREO_VERIFICADOR_CLAVE"),
         avisos=avisos,
     )
 

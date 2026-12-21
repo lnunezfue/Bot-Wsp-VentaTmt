@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import struct
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -448,3 +451,150 @@ def test_el_motivo_del_rechazo_de_sesion_se_informa(monkeypatch):
     red.usados.add("token-1")          # Niubiz ya considera usado el próximo token
     with pytest.raises(pagos_niubiz.ErrorNiubiz, match="Token has been used before"):
         niubiz.crear_sesion(Decimal("80.00"), "1.2.3.4", "100000000001")
+
+
+# --------------------------------------------------------------------------- #
+# Pantalla de resultado y logo (observaciones de Niubiz, 2026-11-09)
+# --------------------------------------------------------------------------- #
+def test_fecha_hora_de_niubiz_se_formatea_o_se_descarta():
+    assert pagos_niubiz.fecha_hora("261109101530") == "09/11/2026 10:15:30"
+    for malo in (None, "", "2611091015", "269909101530", "261109251530", "abcdefghijkl"):
+        assert pagos_niubiz.fecha_hora(malo) is None
+
+
+def test_resultado_aprobado_trae_los_datos_que_exige_niubiz():
+    respuesta = {**AUTORIZADA, "dataMap": {**AUTORIZADA["dataMap"], "TRANSACTION_DATE": "261109101530",
+                                          "ACTION_DESCRIPTION": "Aprobado y completado con exito"}}
+    datos = pagos_niubiz.resultado_para_pantalla(pagos_niubiz.resumen_autorizacion(respuesta),
+                                                 "123456789012", Decimal("120"))
+    assert datos == {"estado": "aprobado", "pedido": "123456789012", "fecha_hora": "09/11/2026 10:15:30",
+                     "importe": "120.00", "moneda": "PEN", "descripcion": "Aprobado y completado con exito"}
+
+
+def test_resultado_denegado_trae_el_motivo_de_niubiz():
+    rechazo = {"errorCode": 400, "data": {"STATUS": "Not Authorized", "ACTION_CODE": "101",
+                                          "ACTION_DESCRIPTION": "Operacion Denegada. Tarjeta vencida",
+                                          "TRANSACTION_DATE": "261109101530"}}
+    datos = pagos_niubiz.resultado_para_pantalla(pagos_niubiz.resumen_autorizacion(rechazo),
+                                                 "123456789012", Decimal("120"))
+    assert datos["estado"] == "denegado"
+    assert datos["descripcion"] == "Operacion Denegada. Tarjeta vencida"
+    assert datos["fecha_hora"] == "09/11/2026 10:15:30" and datos["importe"] == "120.00"
+
+
+def test_resultado_con_cobro_por_otro_monto_no_dice_denegado():
+    # Niubiz cobró S/ 1, no S/ 120: no se emite y el cliente NO debe pagar otra vez.
+    cobro_menor = {**AUTORIZADA, "order": {"purchaseNumber": "123456789012", "amount": 1.0, "currency": "PEN"}}
+    datos = pagos_niubiz.resultado_para_pantalla(pagos_niubiz.resumen_autorizacion(cobro_menor),
+                                                 "123456789012", Decimal("120"))
+    assert datos["estado"] == "en_revision"
+
+
+def test_descripcion_de_niubiz_se_limpia_de_caracteres_de_control():
+    rechazo = {"errorCode": 400, "data": {"STATUS": "Reject", "ACTION_CODE": "190",
+                                          "ACTION_DESCRIPTION": "Denegada\r\n\x00" + "x" * 300}}
+    datos = pagos_niubiz.resultado_para_pantalla(pagos_niubiz.resumen_autorizacion(rechazo),
+                                                 "123456789012", Decimal("120"))
+    assert len(datos["descripcion"]) == 200 and "\n" not in datos["descripcion"] and "\x00" not in datos["descripcion"]
+
+
+async def pedir_resultado(c):
+    return await c.post("/api/v2/venta/niubiz/resultado", json={"booking_id": BOOKING})
+
+
+def test_resultado_de_un_pago_aprobado(entorno_venta, cliente):
+    async def escenario():
+        sesion = await abrir_sesion(cliente)
+        await enviar_formulario(cliente, sesion["action"])
+        return sesion, await pedir_resultado(cliente)
+    sesion, r = correr(escenario())
+    datos = r.json()
+    assert r.status_code == 200 and datos["estado"] == "aprobado"
+    assert datos["pedido"] == sesion["pedido"] and datos["moneda"] == "PEN"
+    assert datos["importe"] == str(Decimal(str(sesion["monto_total"])).quantize(Decimal("0.01")))
+    assert datos["fecha_hora"] == "09/11/2026 10:15:30"
+    assert datos["descripcion"] == "Aprobado y completado con exito"
+    # Ni la tarjeta, ni su marca, ni ids internos de Niubiz salen al navegador.
+    assert "455170" not in r.text and "8059" not in r.text and "visa" not in r.text.lower() and "tx-" not in r.text
+
+
+def test_resultado_de_un_pago_denegado_trae_el_motivo(entorno_venta, cliente):
+    entorno_venta.niubiz.rechazar = True
+
+    async def escenario():
+        sesion = await abrir_sesion(cliente)
+        await enviar_formulario(cliente, sesion["action"])
+        return sesion, await pedir_resultado(cliente)
+    sesion, r = correr(escenario())
+    datos = r.json()
+    assert datos["estado"] == "denegado" and datos["pedido"] == sesion["pedido"]
+    assert datos["descripcion"] == "Denegada" and datos["fecha_hora"] == "09/11/2026 10:15:30"
+    assert "455170" not in r.text
+
+
+def test_resultado_sin_fecha_de_niubiz_usa_la_hora_del_servidor(entorno_venta, cliente):
+    entorno_venta.niubiz.fecha = None
+
+    async def escenario():
+        sesion = await abrir_sesion(cliente)
+        await enviar_formulario(cliente, sesion["action"])
+        return await pedir_resultado(cliente)
+    r = correr(escenario())
+    assert re.fullmatch(r"\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}", r.json()["fecha_hora"])
+
+
+def test_resultado_sin_autorizacion_responde_sin_datos(entorno_venta, cliente):
+    async def escenario():
+        await abrir_sesion(cliente)          # hay sesión, pero el cliente aún no pagó
+        antes = await pedir_resultado(cliente)
+        otra = await cliente.post("/api/v2/venta/niubiz/resultado", json={"booking_id": "no-existe-0000"})
+        return antes, otra
+    antes, otra = correr(escenario())
+    assert antes.json() == {"status": "success", "estado": "sin_datos"}
+    assert otra.json() == {"status": "success", "estado": "sin_datos"}
+
+
+def test_resultado_tras_reintentar_ya_no_muestra_el_intento_anterior(entorno_venta, cliente):
+    entorno_venta.niubiz.rechazar = True
+
+    async def escenario():
+        vieja = await abrir_sesion(cliente)
+        await enviar_formulario(cliente, vieja["action"])
+        denegado = await pedir_resultado(cliente)
+        await cliente.post("/api/v2/venta/niubiz/sesion", json={"booking_id": BOOKING})   # nuevo intento
+        return denegado, await pedir_resultado(cliente)
+    denegado, nuevo = correr(escenario())
+    assert denegado.json()["estado"] == "denegado"
+    assert nuevo.json()["estado"] == "sin_datos"
+
+
+def test_la_sesion_lleva_el_logo_y_el_nombre_del_comercio(entorno_venta, cliente):
+    sesion = correr(abrir_sesion(cliente))
+    esperado = entorno_venta.api._url_pantalla_pago().rsplit("/", 1)[0] + "/logo-niubiz.png"
+    assert sesion["merchant_logo"] == esperado and len(esperado) <= 500
+    assert sesion["merchant_name"] == "Transportes Moquegua Turismo"
+
+
+def test_el_logo_para_niubiz_existe_y_mide_187_por_40():
+    logo = Path(__file__).resolve().parent.parent / "frontend" / "logo-niubiz.png"
+    cabecera = logo.read_bytes()[:24]
+    assert cabecera[:8] == b"\x89PNG\r\n\x1a\n"
+    assert struct.unpack(">II", cabecera[16:24]) == (187, 40)
+
+
+def test_action_lleva_el_id_de_sesion_dentro_de_la_url(entorno_venta, cliente):
+    sesion = correr(abrir_sesion(cliente))
+    esperado = entorno_venta.api._id_sesion_web(BOOKING, sesion["pedido"])
+    assert re.fullmatch(r"[0-9a-f]{32}", esperado)
+    assert sesion["action"].endswith(f"&pedido={sesion['pedido']}&WebSessionID={esperado}")
+
+
+def test_autorizar_con_id_de_sesion_ajeno_no_cobra(entorno_venta, cliente):
+    async def escenario():
+        sesion = await abrir_sesion(cliente)
+        malo = sesion["action"].rsplit("=", 1)[0] + "=" + "0" * 32
+        return await enviar_formulario(cliente, malo)
+    r = correr(escenario())
+    assert r.status_code == 303 and r.headers["location"].endswith("?niubiz=error")
+    assert entorno_venta.niubiz.autorizaciones == []
+

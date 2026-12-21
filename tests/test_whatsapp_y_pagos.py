@@ -306,3 +306,110 @@ def test_el_boton_de_compra_lleva_a_url_frontend(monkeypatch):
                                          secreto_enlace=b"s" * 32)
     url = enviados[0]["interactive"]["action"]["parameters"]["url"]
     assert ok and url.startswith("https://transportesmoquegua.com/app/buscar-viaje.html?c=")
+
+
+# --- Compra por WhatsApp pausada (2026-10-20, trámites con Niubiz) ------------ #
+def test_con_la_compra_pausada_solo_queda_el_asesor_humano(monkeypatch):
+    enviados = []
+    monkeypatch.setattr(whatsapp, "_enviar", lambda numero, payload, **k: enviados.append(payload) or (True, None))
+    ok, _ = whatsapp.enviar_boton_compra("51987654321", token="t", phone_id="p",
+                                         url_frontend="https://x.invalid/buscar-viaje.html",
+                                         secreto_enlace=b"s" * 32, compra_activa=False)
+    assert ok
+    payload = enviados[0]
+    assert payload["type"] == "text" and "interactive" not in payload      # sin botón
+    texto = payload["text"]["body"]
+    assert "Bienvenido" in texto and "ASESOR HUMANO" in texto
+    assert "https://t.me/TmoqueguaBot" in texto and "https://m.me/103404837807133" in texto
+    assert "COMPRAR" not in texto.upper() and "x.invalid" not in texto     # ni texto ni enlace de compra
+
+
+def test_por_defecto_la_compra_sigue_activa(monkeypatch):
+    enviados = []
+    monkeypatch.setattr(whatsapp, "_enviar", lambda numero, payload, **k: enviados.append(payload) or (True, None))
+    whatsapp.enviar_boton_compra("51987654321", token="t", phone_id="p",
+                                 url_frontend="https://x.invalid/buscar-viaje.html", secreto_enlace=b"s" * 32)
+    assert enviados[0]["type"] == "interactive"
+
+
+def test_la_config_lee_el_interruptor_del_env(monkeypatch):
+    import config
+    monkeypatch.delenv("COMPRA_WHATSAPP_ACTIVA", raising=False)
+    assert config.cargar().compra_whatsapp_activa is True
+    monkeypatch.setenv("COMPRA_WHATSAPP_ACTIVA", "0")
+    assert config.cargar().compra_whatsapp_activa is False
+
+
+def test_webhook_con_la_compra_pausada_no_manda_boton_ni_cuenta_embudo(entorno_venta, cliente, monkeypatch):
+    import dataclasses
+    from paneles import registro
+    api = entorno_venta.api
+    monkeypatch.setattr(api, "CONFIG", dataclasses.replace(
+        api.CONFIG, compra_whatsapp_activa=False, whatsapp_token="t", phone_number_id="p"))
+    enviados, enlaces = [], []
+    monkeypatch.setattr(api.whatsapp, "_enviar", lambda numero, payload, **k: enviados.append(payload) or (True, None))
+    monkeypatch.setattr(api, "enviar_boton_compra", entorno_venta.enviar_boton_compra_real)
+    monkeypatch.setattr(registro, "registrar_enlace_enviado", lambda n: enlaces.append(n))
+    _publicar(cliente, _cuerpo("wamid.p1", "hola"))
+    assert len(enviados) == 1 and enviados[0]["type"] == "text"
+    assert enlaces == []                                                   # no hubo enlace de compra
+
+
+# --- Orden del mensaje y botón desde Administración (2026-10-21) -------------- #
+def test_el_mensaje_pone_primero_al_asesor_y_debajo_la_compra(monkeypatch):
+    enviados = []
+    monkeypatch.setattr(whatsapp, "_enviar", lambda numero, payload, **k: enviados.append(payload) or (True, None))
+    whatsapp.enviar_boton_compra("51987654321", token="t", phone_id="p",
+                                 url_frontend="https://x.invalid/buscar-viaje.html", secreto_enlace=b"s" * 32)
+    texto = enviados[0]["interactive"]["body"]["text"]
+    orden = [texto.index(t) for t in ("Bienvenido", "ASESOR HUMANO", "MESSENGER", "TELEGRAM", "COMPRAR PASAJE")]
+    assert orden == sorted(orden)                                   # asesor (Messenger, Telegram) y luego compra
+    assert texto.count("\n 💬 *MESSENGER:*") == 1 and texto.count("\n ✈️ *TELEGRAM:*") == 1   # uno por línea
+    assert enviados[0]["interactive"]["footer"]["text"] == "Toca el botón para continuar 👇"
+    assert enviados[0]["interactive"]["action"]["parameters"]["display_text"] == "COMPRAR PASAJE"
+    assert len(texto) <= 1024
+
+
+def _webhook_y_ver(entorno_venta, cliente, monkeypatch, mensaje_id, *, env_activa, ajuste_panel=None):
+    import dataclasses
+    from paneles import registro
+    api = entorno_venta.api
+    monkeypatch.setattr(api, "CONFIG", dataclasses.replace(
+        api.CONFIG, compra_whatsapp_activa=env_activa, whatsapp_token="t", phone_number_id="p"))
+    if ajuste_panel is not None:
+        registro.fijar_compra_whatsapp(ajuste_panel, None if ajuste_panel else "Niubiz")
+    enviados = []
+    monkeypatch.setattr(api.whatsapp, "_enviar", lambda numero, payload, **k: enviados.append(payload) or (True, None))
+    monkeypatch.setattr(api, "enviar_boton_compra", entorno_venta.enviar_boton_compra_real)
+    _publicar(cliente, _cuerpo(mensaje_id, "hola"))
+    assert len(enviados) == 1
+    return enviados[0]["type"]
+
+
+def test_sin_ajuste_en_el_panel_vale_el_env(entorno_venta, cliente, monkeypatch):
+    assert _webhook_y_ver(entorno_venta, cliente, monkeypatch, "wamid.e0", env_activa=False) == "text"
+
+
+def test_el_panel_enciende_el_boton_aunque_el_env_diga_pausado(entorno_venta, cliente, monkeypatch):
+    # Es el caso real: el servidor tiene COMPRA_WHATSAPP_ACTIVA=0 y el panel lo reactiva sin reiniciar.
+    assert _webhook_y_ver(entorno_venta, cliente, monkeypatch, "wamid.e1", env_activa=False,
+                          ajuste_panel=True) == "interactive"
+
+
+def test_el_panel_apaga_el_boton_aunque_el_env_diga_activo(entorno_venta, cliente, monkeypatch):
+    assert _webhook_y_ver(entorno_venta, cliente, monkeypatch, "wamid.e2", env_activa=True,
+                          ajuste_panel=False) == "text"
+
+
+def test_si_la_base_falla_al_leer_el_boton_vale_el_env(entorno_venta, monkeypatch):
+    from paneles import consultas
+
+    def rota():
+        raise RuntimeError("disco lleno")
+    monkeypatch.setattr(consultas, "compra_whatsapp_panel", rota)
+    api = entorno_venta.api
+    import dataclasses
+    monkeypatch.setattr(api, "CONFIG", dataclasses.replace(api.CONFIG, compra_whatsapp_activa=False))
+    assert api._compra_whatsapp_activa() is False
+    monkeypatch.setattr(api, "CONFIG", dataclasses.replace(api.CONFIG, compra_whatsapp_activa=True))
+    assert api._compra_whatsapp_activa() is True

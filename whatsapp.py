@@ -247,36 +247,58 @@ def _enviar(numero_destino: str, payload: dict, *, token: str, phone_id: str,
 
 
 def enviar_boton_compra(numero_destino: str, *, token: str, phone_id: str,
-                        url_frontend: str, secreto_enlace: bytes) -> tuple[bool, str | None]:
+                        url_frontend: str, secreto_enlace: bytes,
+                        compra_activa: bool = True) -> tuple[bool, str | None]:
     """
     El único mensaje del bot: bienvenida, botón "COMPRAR PASAJE" y canales del
     asesor humano. Sin encabezado (logo) ni paso de Términos y Condiciones
     (pedido de la empresa, 2026-10-15). Un mensaje con botón de enlace admite
     UN solo botón: por eso el asesor va como enlaces en el texto.
-    ENVÍA UN WHATSAPP REAL. Devuelve (ok, error); el error nunca incluye el token.
+
+    compra_activa=False (COMPRA_WHATSAPP_ACTIVA=0): compra pausada. Sale un
+    mensaje de texto simple, sin botón ni enlace de compra, solo con el asesor
+    humano. ENVÍA UN WHATSAPP REAL. Devuelve (ok, error); el error nunca incluye el token.
     """
     if not token or not phone_id:
         return False, "Faltan WHATSAPP_TOKEN o PHONE_NUMBER_ID."
 
+    bienvenida = (
+        "🚌 *¡Bienvenido(a) a Transportes Moquegua Turismo!*\n"
+        "Tu viaje comienza con nosotros.\n\n"
+    )
+    asesor = (
+        "👩‍💻 *ASESOR HUMANO*\n"
+        "¿Tienes alguna consulta o necesitas orientación? Accede a nuestros canales de atención virtual haciendo clic en:\n"
+        " 💬 *MESSENGER:* https://m.me/103404837807133\n"
+        " ✈️ *TELEGRAM:* https://t.me/TmoqueguaBot"
+    )
+
+    if not compra_activa:
+        payload = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": numero_destino,
+            "type": "text",
+            "text": {"preview_url": False, "body": bienvenida + asesor},
+        }
+        return _enviar(numero_destino, payload, token=token, phone_id=phone_id, que="Mensaje de asesor")
+
     # El enlace sale de URL_FRONTEND (.env). Hubo una URL fija a
     # /beta/buscar%20viaje/1-2-corregir.html que ignoraba el .env: con la carpeta
     # frontend/ esa página ya no existe y el cliente no llegaba a buscar-viaje.html.
-
+    # Orden pedido el 2026-10-21: primero el asesor humano, y debajo la compra
+    # con su botón (el pie "Toca el botón…" queda justo encima del botón).
     texto = (
-        "🚌 *¡Bienvenido(a) a Transportes Moquegua Turismo!*\n"
-        "Tu viaje comienza con nosotros.\n\n"
-        "¿Qué deseas realizar? Selecciona una opción:\n\n"
+        bienvenida
+        + "¿Qué deseas realizar? Selecciona una opción:\n\n"
+        + asesor + "\n\n"
         "🎫 *COMPRAR PASAJE*\n"
-        "Compra tu pasaje de forma rápida y segura. Nuestro asistente automático te guiará paso a paso durante todo el proceso.\n\n"
-        "👩‍💻 *ASESOR HUMANO*\n"
-        "¿Tienes alguna consulta o necesitas orientación? Accede a nuestros canales de atención virtual haciendo clic en:\n"
-        " ✈️ *TELEGRAM:* https://t.me/TmoqueguaBot"
-        " 💬 *MESSENGER:* https://m.me/103404837807133"
+        "Compra tu pasaje de forma rápida y segura. Nuestro asistente automático te guiará paso a paso durante todo el proceso."
     )
 
     separador = "&" if "?" in url_frontend else "?"
     url = f"{url_frontend}{separador}{urlencode({'c': firmar_contacto(numero_destino, secreto_enlace)})}"
-    
+
     payload = {
         "messaging_product": "whatsapp",
         "recipient_type": "individual",

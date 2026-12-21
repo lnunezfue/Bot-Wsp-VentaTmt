@@ -119,7 +119,7 @@ def test_ya_pague_alerta_retiene_y_no_emite(entorno_venta, cliente):
     assert "No emitir sin ver el pago" in inc["mensaje"]
     assert json.loads(inc["contexto"])["numero_operacion"] == "00350376"
     venta = entorno_venta.venta(BOOKING)
-    assert venta.pago_pendiente_hasta >= time.monotonic() + 29 * 60
+    assert venta.retencion_hasta >= time.monotonic() + 29 * 60
     assert entorno_venta.jelaf.llamadas["grabar_venta"] == 0
     assert db.consultar_uno("SELECT COUNT(*) FROM venta WHERE booking_id = ?", (BOOKING,))[0] == 0
 
@@ -191,11 +191,12 @@ def test_al_vencer_la_retencion_no_se_duplica_la_alerta(entorno_venta, cliente):
         venta = entorno_venta.venta(BOOKING)
         venta.last_activity -= 10_000
         venta.pago_pendiente_hasta = 0.0
+        venta.retencion_hasta = 0.0
         await entorno_venta.api._pasada_de_limpieza()
     correr(escenario())
     assert entorno_venta.venta(BOOKING) is None
-    assert [i["tipo"] for i in incidencias()] == ["pago_reclamado", "sesion_liberada"]
-    assert "reclamo de pago" in incidencias("sesion_liberada")[0]["mensaje"]
+    # B2: la alerta crítica del reclamo sigue sola; no se crea otra incidencia, queda en la bitácora.
+    assert [i["tipo"] for i in incidencias()] == ["pago_reclamado"]
 
 
 def test_pago_reclamado_ofrece_emitir_a_mano_devolucion_y_sin_accion():

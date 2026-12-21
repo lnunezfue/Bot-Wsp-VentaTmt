@@ -19,20 +19,45 @@ import logging
 import re
 import smtplib
 import ssl
+import time
 from dataclasses import dataclass
 from email.message import EmailMessage
-from email.utils import formataddr, make_msgid
+from email.utils import formataddr, getaddresses, make_msgid
 from pathlib import Path
 
 log = logging.getLogger("tmt.correo")
 
 EMPRESA = "Empresa de Transportes Moquegua Turismo S.R.L."
 TIMEOUT = 20
+# Un fallo de red o del servidor de correo (tiempo agotado, 4xx) se reintenta: antes un solo
+# tropiezo dejaba el boleto sin enviar. Pausa creciente (3 s, 6 s). Los tests la ponen en 0.
+REINTENTOS = 2
+PAUSA_REINTENTO_SEGUNDOS = 3
 _CORREO = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}$")
 
 
 def correo_valido(valor: str | None) -> bool:
     return bool(valor) and len(valor) <= 120 and bool(_CORREO.match(valor))
+
+
+# Texto pedido por la empresa (2026-11-07), tal cual: se muestra al cliente y al panel.
+MENSAJE_DOMINIO_BLOQUEADO = ("Por favor, utilice una cuenta de correo electrónico que no pertenezca a "
+                             "Hotmail ni Outlook. Esta medida es temporal. Agradecemos su comprensión.")
+
+
+def dominio_bloqueado(valor: str | None, bloqueados: tuple[str, ...]) -> bool:
+    """
+    ¿La dirección es de un dominio al que por ahora no se mandan boletos? (2026-11-07: los envíos
+    a Hotmail/Outlook causaron la suspensión del buzón remitente). Cada entrada de `bloqueados`
+    es un dominio exacto ("msn.com") o, sin punto, un nombre que vale con cualquier terminación
+    ("hotmail" = hotmail.com, hotmail.es, hotmail.com.pe...). Un subdominio ajeno
+    ("empresa.live.com") no cuenta.
+    """
+    dominio = (valor or "").rpartition("@")[2].strip().lower()
+    if not dominio or "@" not in (valor or ""):
+        return False
+    primera = dominio.split(".", 1)[0]
+    return any(dominio == b if "." in b else primera == b for b in bloqueados)
 
 
 @dataclass(frozen=True)
@@ -81,6 +106,14 @@ DIRECCIONES_EMBARQUE = {
     "LIMA": "AV. PANAMERICANA SUR KM 11.300, COUNTER 24, VÍA AUXILIAR, SAN JUAN DE MIRAFLORES",
 }
 
+
+def direccion_embarque(origen: str, embarque: str) -> str:
+    """La de Lima es la de Atocongo: a quien sube en otro punto no se le manda ahí (N70-SN)."""
+    if origen == "LIMA" and embarque != "LIMA" and "ATOCONGO" not in embarque:
+        return ""
+    return DIRECCIONES_EMBARQUE.get(origen, "")
+
+
 # Condiciones resumidas (las mismas de la ventana de Términos de la compra).
 IMPORTANTE = (
     "En este correo te adjuntamos tu(s) boleto(s) en PDF. El comprobante electrónico también se puede "
@@ -112,12 +145,16 @@ def _hora_ampm(hhmm: str) -> str:
 
 def armar(venta: dict, adjuntos: list[tuple[str, bytes]], *, destinatario: str,
           remitente: str, nombre_remitente: str,
-          url_terminos: str = "https://transportesmoquegua.com/terminos-pasajes.html") -> EmailMessage:
+          url_terminos: str = "https://transportesmoquegua.com/terminos-pasajes.html",
+          copia_oculta: tuple[str, ...] = ()) -> EmailMessage:
     """
     venta: fila de `venta` con sus `boletos` (consultas.venta_de_booking).
     Formato de los correos de compra que la empresa dio de referencia: cabecera
     con logo y "¡Se realizó su compra con éxito!", comprador, pedido y total,
     ruta con fecha, tabla de boletos, total neto, "Importante" y despedida.
+
+    copia_oculta: direcciones de la empresa que reciben el MISMO correo en copia oculta (BCC): el
+    cliente no las ve y la empresa comprueba que el boleto salió. Si coincide con el comprador, se omite.
     """
     e = html.escape
     boletos = venta.get("boletos") or []
@@ -128,7 +165,8 @@ def armar(venta: dict, adjuntos: list[tuple[str, bytes]], *, destinatario: str,
     ruta = f"{origen} - {str(venta.get('destino') or '').upper()}"
     embarque = str(venta.get("embarque_lugar") or origen).upper()
     hora_embarque = _hora_ampm(venta.get("embarque_hora") or hora_viaje)
-    direccion = DIRECCIONES_EMBARQUE.get(origen, "")
+    direccion = direccion_embarque(origen, embarque)
+    arribo = str(venta.get("arribo_lugar") or venta.get("destino") or "").upper()
     factura = venta.get("comprobante") == "factura"
     total = _soles(venta.get("monto_total"))
     logo_cid = make_msgid(domain="transportesmoquegua.com")
@@ -152,6 +190,7 @@ def armar(venta: dict, adjuntos: list[tuple[str, bytes]], *, destinatario: str,
         f'<td style="{celda};text-align:center">{e(embarque)}</td>'
         f'<td style="{celda};text-align:center">{e(direccion)}</td>'
         f'<td style="{celda};text-align:center">{e(hora_embarque)}</td>'
+        f'<td style="{celda};text-align:center">{e(arribo)}</td>'
         "</tr>"
         for b in boletos
     )
@@ -192,7 +231,8 @@ def armar(venta: dict, adjuntos: list[tuple[str, bytes]], *, destinatario: str,
        <tr><th style="{cabecera}">Pasajero</th><th style="{cabecera};text-align:center">Comprobante</th>
            <th style="{cabecera};text-align:center">Asiento</th><th style="{cabecera};text-align:center">Precio S/</th>
            <th style="{cabecera};text-align:center">Embarque</th><th style="{cabecera};text-align:center">Dirección</th>
-           <th style="{cabecera};text-align:center">Hora Embarque</th></tr>
+           <th style="{cabecera};text-align:center">Hora Embarque</th>
+           <th style="{cabecera};text-align:center">Arribo</th></tr>
        {filas}
      </table></td></tr>
    <tr><td style="padding:18px 20px 26px;text-align:center;font-size:20px;color:#111">
@@ -212,7 +252,7 @@ def armar(venta: dict, adjuntos: list[tuple[str, bytes]], *, destinatario: str,
         f"Total Neto: S/ {total}", "",
         f"{ruta} ({fecha_viaje} {_hora_ampm(hora_viaje)})",
         *[f"- {_nombre(b)} | {b.get('nro_boleto') or 'Por confirmar'} | Asiento {b.get('asiento')} | "
-          f"S/ {_soles(b.get('precio'))} | {embarque} {direccion} {hora_embarque}" for b in boletos],
+          f"S/ {_soles(b.get('precio'))} | {embarque} {direccion} {hora_embarque} | Arribo {arribo}" for b in boletos],
         "", "IMPORTANTE", *[f"- {p}" for p in IMPORTANTE],
         f"- Términos y condiciones: {url_terminos}", "", "Gracias por su compra",
     ])
@@ -222,6 +262,9 @@ def armar(venta: dict, adjuntos: list[tuple[str, bytes]], *, destinatario: str,
                       f"{str(venta.get('destino') or '').title()}, {fecha_viaje}")
     msg["From"] = formataddr((nombre_remitente, remitente))
     msg["To"] = destinatario
+    copias = [c for c in dict.fromkeys(copia_oculta) if c and c.lower() != destinatario.lower()]
+    if copias:
+        msg["Bcc"] = ", ".join(copias)       # smtplib lo usa para el sobre y lo quita de lo que envía
     msg["Message-ID"] = make_msgid(domain=remitente.rpartition("@")[2] or None)
     msg.set_content(texto)
     msg.add_alternative(cuerpo_html, subtype="html")
@@ -247,26 +290,61 @@ class Resultado:
     causa: str | None = None
 
 
-def enviar(msg: EmailMessage, cfg: ConfigCorreo) -> Resultado:
-    """ENVÍA UN CORREO REAL. 465 = SSL directo; otro puerto = STARTTLS. Nunca lanza."""
-    if not cfg.configurado:
-        return Resultado(False, "Faltan SMTP_HOST, SMTP_USUARIO, SMTP_PASSWORD o CORREO_REMITENTE.", "servicio")
+def _enviar_por_smtp(s: smtplib.SMTP, msg: EmailMessage) -> None:
+    """
+    send_message solo lanza si el servidor rechaza a TODOS los destinatarios; si rechaza a uno
+    y acepta a otro (p. ej. el cliente rechazado y la copia de la empresa aceptada) devuelve
+    el rechazado y NO lanza. Aquí eso cuenta como fallo del cliente, no como enviado.
+    """
+    rechazados = s.send_message(msg) or {}
+    comprador = {a.lower() for _, a in getaddresses(msg.get_all("To", []))}
+    if comprador & {str(a).lower() for a in rechazados}:
+        raise smtplib.SMTPRecipientsRefused(rechazados)
+    if rechazados:
+        log.warning("El servidor rechazó la copia de control (%d dirección/es); el cliente sí la recibió.", len(rechazados))
+
+
+def _intentar_enviar(msg: EmailMessage, cfg: ConfigCorreo) -> tuple[Resultado, bool]:
+    """Un intento de envío. Devuelve (resultado, ¿vale la pena reintentar?)."""
     contexto = ssl.create_default_context()
     try:
         if cfg.puerto == 465:
             with smtplib.SMTP_SSL(cfg.host, cfg.puerto, timeout=TIMEOUT, context=contexto) as s:
                 s.login(cfg.usuario, cfg.password)
-                s.send_message(msg)
+                _enviar_por_smtp(s, msg)
         else:
             with smtplib.SMTP(cfg.host, cfg.puerto, timeout=TIMEOUT) as s:
                 s.starttls(context=contexto)
                 s.login(cfg.usuario, cfg.password)
-                s.send_message(msg)
+                _enviar_por_smtp(s, msg)
     except smtplib.SMTPAuthenticationError:
         return Resultado(False, "El servidor de correo rechazó el usuario o la clave (SMTP_USUARIO/SMTP_PASSWORD).",
-                         "servicio")
+                         "servicio"), False
     except smtplib.SMTPRecipientsRefused:
-        return Resultado(False, "El servidor de correo rechazó la dirección del cliente.", "destinatario")
+        return Resultado(False, "El servidor de correo rechazó la dirección del cliente.", "destinatario"), False
+    except smtplib.SMTPResponseException as e:
+        # 4xx: el servidor pidió volver a intentar; 5xx: rechazo definitivo (mensaje enorme, política...).
+        return Resultado(False, f"No se pudo enviar el correo ({type(e).__name__} {e.smtp_code}).", "servicio"), e.smtp_code < 500
     except (smtplib.SMTPException, OSError) as e:
-        return Resultado(False, f"No se pudo enviar el correo ({type(e).__name__}).", "servicio")
-    return Resultado(True)
+        return Resultado(False, f"No se pudo enviar el correo ({type(e).__name__}).", "servicio"), True
+    return Resultado(True), False
+
+
+def enviar(msg: EmailMessage, cfg: ConfigCorreo) -> Resultado:
+    """
+    ENVÍA UN CORREO REAL. 465 = SSL directo; otro puerto = STARTTLS. Nunca lanza.
+    Reintenta (hasta REINTENTOS veces, con pausa) los fallos de red o temporales del servidor;
+    no reintenta una clave mala ni una dirección rechazada. Bloquea mientras espera: se llama
+    desde un hilo (asyncio.to_thread), nunca desde el bucle de la app.
+    """
+    if not cfg.configurado:
+        return Resultado(False, "Faltan SMTP_HOST, SMTP_USUARIO, SMTP_PASSWORD o CORREO_REMITENTE.", "servicio")
+    resultado = Resultado(False, "No se pudo enviar el correo.", "servicio")
+    for intento in range(REINTENTOS + 1):
+        if intento:
+            time.sleep(PAUSA_REINTENTO_SEGUNDOS * intento)
+        resultado, reintentar = _intentar_enviar(msg, cfg)
+        if resultado.ok or not reintentar:
+            break
+        log.warning("Correo: intento %d de %d falló (%s).", intento + 1, REINTENTOS + 1, resultado.error)
+    return resultado

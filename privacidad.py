@@ -33,3 +33,11 @@ def booking(valor: str | None) -> str:
     """Primeros 8 caracteres del booking_id: suficiente para correlacionar, inútil para secuestrar la venta (S2)."""
     v = str(valor or "")
     return (v[:8] + "…") if len(v) > 8 else v
+
+
+def correo(valor: str | None) -> str:
+    """'carlos.huanca@gmail.com' → 'c***@gmail.com' (el dominio sirve para ver errores de tipeo)."""
+    usuario, _, dominio = str(valor or "").partition("@")
+    if not usuario or not dominio:
+        return "***"
+    return f"{usuario[0]}***@{dominio}"

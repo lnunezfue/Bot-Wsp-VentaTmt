@@ -44,6 +44,7 @@ VARIABLES_PRUEBA = {
     "PANELES_TOKEN": "clave-panel-prueba",
     "PANELES_CLAVE_CIUDADES": "clave-ciudades-prueba",
     "PANELES_CLAVE_PASARELAS": "clave-pasarelas-prueba",
+    "PANELES_CLAVE_USUARIOS": "clave-usuarios-prueba",
     "PANELES_ENVIO_REAL": "0",
     "EXIGIR_CONTACTO": "0",
     "URL_FRONTEND": "http://localhost:5500/buscar-viaje.html",
@@ -66,6 +67,13 @@ CAJERO = {"CodiEmpresa": 1, "CodiPuntoVenta": 17, "CodiSucursal": 2, "CodiUsuari
 EMPRESA = {"id": "1", "label": "EMPRESA DE PRUEBA S.R.L", "Ruc": "20000000001",
            "Direccion": "AV. PRUEBA 123", "Electronico": "S"}
 CORRELATIVO = {"TipoTerminalElectronico": "E", "TipoImpresora": "1"}
+
+
+@pytest.fixture(autouse=True)
+def sin_pausa_de_reintentos(monkeypatch):
+    """El correo reintenta con pausa (3 s, 6 s): en los tests no se espera."""
+    import correo
+    monkeypatch.setattr(correo, "PAUSA_REINTENTO_SEGUNDOS", 0)
 
 
 @pytest.fixture(autouse=True)
@@ -336,6 +344,7 @@ class NiubizFalso:
         self.monto_cobrado = None      # None = cobra lo pedido
         self.sin_respuesta = False
         self.marca = "visa"
+        self.fecha = "261109101530"    # TRANSACTION_DATE (aammddHHMMSS); None = Niubiz no la manda
 
     def crear_sesion(self, monto, ip, pedido):
         self.sesiones.append((monto, pedido))
@@ -348,12 +357,15 @@ class NiubizFalso:
         self.autorizaciones.append((token, pedido, monto))
         if self.rechazar:
             return {"errorCode": 400, "data": {"STATUS": "Reject", "ACTION_CODE": "190",
-                                               "ACTION_DESCRIPTION": "Denegada", "CARD": "455170******8059"}}
+                                               "ACTION_DESCRIPTION": "Denegada", "CARD": "455170******8059",
+                                               **({"TRANSACTION_DATE": self.fecha} if self.fecha else {})}}
         cobrado = self.monto_cobrado if self.monto_cobrado is not None else monto
         return {"order": {"purchaseNumber": pedido, "amount": float(cobrado), "currency": "PEN",
                           "transactionId": f"tx-{pedido}"},
                 "dataMap": {"STATUS": "Authorized", "ACTION_CODE": "000", "TRACE_NUMBER": "123",
-                            "CARD": "455170******8059", "BRAND": self.marca}}
+                            "ACTION_DESCRIPTION": "Aprobado y completado con exito",
+                            "CARD": "455170******8059", "BRAND": self.marca,
+                            **({"TRANSACTION_DATE": self.fecha} if self.fecha else {})}}
 
 
 @pytest.fixture

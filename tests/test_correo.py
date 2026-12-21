@@ -113,3 +113,106 @@ def test_correo_valido():
     assert correo.correo_valido("cliente.uno@ejemplo.com.pe")
     assert not correo.correo_valido("sin-arroba") and not correo.correo_valido("a@b") and not correo.correo_valido("")
     assert not correo.correo_valido("a<b>@ejemplo.com")
+
+
+# --- Copia oculta a la empresa, rechazos parciales y reintentos (2026-10-22) -------------- #
+import smtplib   # noqa: E402
+
+import pytest   # noqa: E402
+
+
+def _smtp_que_graba(monkeypatch, *, falla=None, rechaza=None):
+    """SMTP_SSL falso sobre la clase REAL: send_message arma los destinatarios (To, Cc y Bcc) como en producción."""
+    visto = {"intentos": 0, "sobres": [], "textos": []}
+
+    class Falso(smtplib.SMTP_SSL):
+        def __init__(self, *a, **k):
+            visto["intentos"] += 1
+            if falla and visto["intentos"] <= falla[0]:
+                raise falla[1]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def login(self, *a):
+            return (235, b"ok")
+
+        def ehlo_or_helo_if_needed(self):
+            return None
+
+        def has_extn(self, opt):
+            return False
+
+        def sendmail(self, from_addr, to_addrs, msg, *a, **k):
+            visto["sobres"].append((from_addr, list(to_addrs)))
+            visto["textos"].append(msg if isinstance(msg, str) else msg.decode("utf-8", "replace"))
+            return dict(rechaza or {})
+    monkeypatch.setattr(correo.smtplib, "SMTP_SSL", Falso)
+    return visto
+
+
+def test_la_copia_oculta_llega_a_la_empresa_y_el_cliente_no_la_ve(monkeypatch):
+    visto = _smtp_que_graba(monkeypatch)
+    msg = correo.armar(VENTA, [], destinatario="cliente@ejemplo.com", remitente=CFG.remitente,
+                       nombre_remitente=CFG.nombre_remitente, copia_oculta=("tuboleto@ejemplo.com",))
+    assert correo.enviar(msg, CFG) == correo.Resultado(True)
+    (de, para), = visto["sobres"]
+    assert de == "boletos@ejemplo.com" and sorted(para) == ["cliente@ejemplo.com", "tuboleto@ejemplo.com"]
+    assert "Bcc" not in visto["textos"][0] and "tuboleto@ejemplo.com" not in visto["textos"][0]   # el cliente no la ve
+
+
+def test_sin_copia_oculta_o_si_el_comprador_es_la_propia_empresa_no_se_duplica():
+    sin = correo.armar(VENTA, [], destinatario="cliente@ejemplo.com", remitente="a@ejemplo.com", nombre_remitente="T")
+    assert sin["Bcc"] is None
+    propio = correo.armar(VENTA, [], destinatario="Tuboleto@Ejemplo.com", remitente="a@ejemplo.com", nombre_remitente="T",
+                          copia_oculta=("tuboleto@ejemplo.com", "otra@ejemplo.com", "otra@ejemplo.com"))
+    assert propio["Bcc"] == "otra@ejemplo.com"
+
+
+def test_si_el_servidor_rechaza_al_cliente_pero_acepta_la_copia_NO_cuenta_como_enviado(monkeypatch):
+    # send_message solo lanza si rechaza a TODOS; con la copia aceptada habría dicho «enviado» sin llegar al cliente.
+    _smtp_que_graba(monkeypatch, rechaza={"cliente@ejemplo.com": (550, b"No such user")})
+    msg = correo.armar(VENTA, [], destinatario="cliente@ejemplo.com", remitente=CFG.remitente,
+                       nombre_remitente=CFG.nombre_remitente, copia_oculta=("tuboleto@ejemplo.com",))
+    r = correo.enviar(msg, CFG)
+    assert not r.ok and r.causa == "destinatario"
+
+
+def test_si_solo_rechaza_la_copia_el_cliente_si_la_recibio(monkeypatch):
+    _smtp_que_graba(monkeypatch, rechaza={"tuboleto@ejemplo.com": (550, b"buzon lleno")})
+    msg = correo.armar(VENTA, [], destinatario="cliente@ejemplo.com", remitente=CFG.remitente,
+                       nombre_remitente=CFG.nombre_remitente, copia_oculta=("tuboleto@ejemplo.com",))
+    assert correo.enviar(msg, CFG).ok
+
+
+def test_un_fallo_de_red_se_reintenta_y_el_boleto_sale(monkeypatch):
+    visto = _smtp_que_graba(monkeypatch, falla=(2, OSError("tiempo agotado")))
+    msg = correo.armar(VENTA, [], destinatario="cliente@ejemplo.com", remitente=CFG.remitente, nombre_remitente="T")
+    assert correo.enviar(msg, CFG).ok and visto["intentos"] == 3 and len(visto["sobres"]) == 1
+
+
+def test_si_todos_los_intentos_fallan_se_informa_como_problema_del_servicio(monkeypatch):
+    visto = _smtp_que_graba(monkeypatch, falla=(99, OSError("sin red")))
+    msg = correo.armar(VENTA, [], destinatario="cliente@ejemplo.com", remitente=CFG.remitente, nombre_remitente="T")
+    r = correo.enviar(msg, CFG)
+    assert not r.ok and r.causa == "servicio" and visto["intentos"] == correo.REINTENTOS + 1
+
+
+@pytest.mark.parametrize("error", [
+    smtplib.SMTPAuthenticationError(535, b"clave mala"),
+    smtplib.SMTPRecipientsRefused({"x@ejemplo.com": (550, b"no existe")}),
+    smtplib.SMTPResponseException(552, b"mensaje demasiado grande"),
+])
+def test_lo_que_no_se_arregla_reintentando_no_se_reintenta(monkeypatch, error):
+    visto = _smtp_que_graba(monkeypatch, falla=(99, error))
+    msg = correo.armar(VENTA, [], destinatario="cliente@ejemplo.com", remitente=CFG.remitente, nombre_remitente="T")
+    assert not correo.enviar(msg, CFG).ok and visto["intentos"] == 1
+
+
+def test_un_rechazo_temporal_4xx_si_se_reintenta(monkeypatch):
+    visto = _smtp_que_graba(monkeypatch, falla=(1, smtplib.SMTPResponseException(451, b"intenta luego")))
+    msg = correo.armar(VENTA, [], destinatario="cliente@ejemplo.com", remitente=CFG.remitente, nombre_remitente="T")
+    assert correo.enviar(msg, CFG).ok and visto["intentos"] == 2

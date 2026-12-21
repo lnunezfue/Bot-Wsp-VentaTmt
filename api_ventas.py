@@ -54,6 +54,7 @@ config_mod.configurar_salida_utf8()
 
 import boleto_pdf  # noqa: E402
 import correo  # noqa: E402
+import validar_correo  # noqa: E402
 import pagos_niubiz  # noqa: E402
 import pagos_yupy  # noqa: E402
 import planos  # noqa: E402
@@ -67,6 +68,7 @@ from jelaf_http import (  # noqa: E402
     ErrorJelaf,
     EstadoTurno,
     ViajeJelaf,
+    a_decimal,
     a_fecha_jelaf,
     minutos_del_dia,
 )
@@ -75,12 +77,15 @@ from venta_jelaf import TARJETAS, DatosIncompletos, DatosPago, Facturacion, ruc_
 from limitador import Limitador, ip_cliente  # noqa: E402
 from pagos_niubiz import ClienteNiubiz, ErrorNiubiz  # noqa: E402
 from pagos_yupy import ClienteYupy, ErrorYupy, esquema_orden, evaluar_orden, medio_de_pago, pago_aprobado  # noqa: E402
-from paneles import consultas, registro, tiempo  # noqa: E402
+from paneles import atencion, consultas, registro, tiempo  # noqa: E402
 from paneles import db as paneles_db  # noqa: E402
 from paneles.api_paneles import configurar as configurar_paneles  # noqa: E402
 from paneles.api_paneles import configurar_admin  # noqa: E402
+from paneles.api_paneles import configurar_incidencias  # noqa: E402
 from paneles.api_paneles import exigir_token  # noqa: E402
 from paneles.api_paneles import router as router_paneles  # noqa: E402
+from masivo.api import configurar as configurar_masivo  # noqa: E402
+from masivo.api import router as router_masivo  # noqa: E402
 
 log = logging.getLogger("tmt.api")
 
@@ -155,6 +160,12 @@ async def _reaper_pool_inactivo():
     """
     while True:
         await asyncio.sleep(30)
+        try:
+            await _barrer_incidencias()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("[incidencias] el barrido falló: %s: %s", type(e).__name__, e)
         if not pool_jelaf:
             continue
         try:
@@ -165,6 +176,43 @@ async def _reaper_pool_inactivo():
             raise
         except Exception as e:
             log.warning("[reaper] %s: %s", type(e).__name__, e)
+
+
+# Bandeja de incidencias: las que una venta emitida ya dejó sin objeto (el cliente eligió otro
+# asiento y terminó, o volvió a comprar el mismo viaje) se cierran solas con constancia, y las
+# repetidas se agrupan. Se hace al emitir cada venta (registro.registrar_venta) y, por si algo
+# se escapó, también al arrancar y cada 5 minutos.
+BARRIDO_INCIDENCIAS_CADA_SEGUNDOS = 300
+HORAS_REVISAR_COBRO_LEVE = 3        # más que registro.HORAS_ARCHIVO_LEVES: se mira antes de archivar
+_ultimo_barrido_incidencias: float | None = None
+
+
+async def _revisar_leves_con_cobro() -> None:
+    """
+    Una leve con cobro de Niubiz abierto se archiva sola a las 2 h. Mientras tanto se vuelve a
+    mirar Yape: si el cliente pagó tarde queda como cobrado sin boleto. Solo lee Niubiz; no emite.
+    """
+    try:
+        for booking_id in consultas.compras_leves_con_cobro_niubiz(HORAS_REVISAR_COBRO_LEVE):
+            pago = consultas.pago_de_booking(booking_id)
+            if pago:
+                await _revisar_yape(booking_id, pago, "revisión después de soltar la venta")
+    except Exception as e:
+        log.warning("No se pudieron revisar las leves con cobro abierto: %s", type(e).__name__)
+
+
+async def _barrer_incidencias() -> None:
+    global _ultimo_barrido_incidencias
+    if _ultimo_barrido_incidencias is not None \
+            and time.monotonic() - _ultimo_barrido_incidencias < BARRIDO_INCIDENCIAS_CADA_SEGUNDOS:
+        return
+    _ultimo_barrido_incidencias = time.monotonic()
+    await _revisar_leves_con_cobro()
+    r = await asyncio.to_thread(registro.barrido_de_incidencias)
+    if r and (r["agrupadas"] or r["cerradas"] or r.get("archivadas") or r.get("escaladas") or r.get("unidas")):
+        log.info("Incidencias: %d repetida(s) agrupada(s), %d cerrada(s) porque la compra terminó, %d leve(s) "
+                 "juntada(s) con la crítica de su compra, %d subida(s) a crítica por Niubiz, %d leve(s) archivada(s).",
+                 r["agrupadas"], r["cerradas"], r.get("unidas", 0), r.get("escaladas", 0), r.get("archivadas", 0))
 
 
 async def _pasada_de_limpieza() -> None:
@@ -220,12 +268,15 @@ async def _conciliar_venta(booking_id: str) -> bool:
         pago = consultas.pago_de_booking(booking_id)
         if not pago or pago["estado"] != "pendiente":
             return False
+        if consultas.dinero_resuelto(booking_id):
+            return False      # ya se emitió a mano o se devolvió: emitir aquí sería un boleto doble
         monto = (Decimal(pago["monto_centimos"]) / 100).quantize(Decimal("0.01"))
         tx_pagada, _, _, _ = await asyncio.to_thread(_buscar_pago, pago, monto)
     except Exception as e:
         log.info("Conciliador: no se pudo consultar el cobro de %s: %s", privacidad.booking(booking_id), e)
         return False
     if not tx_pagada:
+        await _revisar_yape(booking_id, pago, "conciliador, con la venta activa")
         return False
     if pago.get("proveedor") == "niubiz":
         medio = "NIUBIZ"
@@ -246,6 +297,114 @@ async def _conciliar_venta(booking_id: str) -> bool:
     return False
 
 
+# A1 (2026-10-29): un Yape pagado dentro del formulario de Niubiz se cobra sin que
+# nuestro servidor autorice ni reciba aviso (N63-SN; casos del 17/10 y del 22/10). El
+# conciliador, el «Ya pagué» y la limpieza lo consultan en Niubiz (solo lectura) y, si
+# pagó el monto exacto, queda como COBRADO SIN BOLETO (crítica) igual que con Yupy.
+# NO se emite: emitir solo con un Yape (A2) espera su propio visto bueno.
+YAPE_CACHE_SEGUNDOS = 20
+_cache_yape: dict[str, tuple[float, list[dict]]] = {}
+
+
+def _intentos_yape(pago: dict) -> list[dict]:
+    """Bloqueante. Los Yape de los pedidos de esta compra. Lanza ErrorNiubiz si Niubiz no responde."""
+    todas = []
+    for dia in consultas.dias_del_pago(pago):
+        guardada = _cache_yape.get(dia)
+        if guardada and time.monotonic() - guardada[0] < YAPE_CACHE_SEGUNDOS:
+            lista = guardada[1]
+        else:
+            lista = niubiz.transacciones_yape(dia)
+            _cache_yape[dia] = (time.monotonic(), lista)
+        todas += lista
+    return pagos_niubiz.yape_de_pedidos(todas, consultas.pedidos_de_pago(pago))
+
+
+def _yape_pagado(pago: dict, monto: Decimal) -> dict | None:
+    """
+    Bloqueante (correr en un hilo). El Yape que pagó exactamente `monto` en algún pedido de
+    esta compra, o None. Lanza ErrorNiubiz si Niubiz no responde: eso nunca es «no pagó».
+    """
+    if pago.get("proveedor") != "niubiz" or not niubiz.configurado:
+        return None
+    intentos = _intentos_yape(pago)
+    if pagos_niubiz.veredicto_niubiz(intentos, None, monto)["estado"] != "yape_pagado":
+        return None
+    esperado = monto.quantize(Decimal("0.01"))
+    t = next(x for x in intentos if x.get("status") == "TP" and not x.get("fechaHoraVoid")
+             and a_decimal(x.get("amount")) == esperado)
+    return {"pedido": t.get("purchaseNumber"), "operacion": t.get("operationNumber"),
+            "hora": t.get("fechaHoraTransaction"), "billetera": pagos_niubiz.billetera(t)}
+
+
+async def _niubiz_sin_pago(pago: dict, monto: Decimal) -> dict | None:
+    """
+    El veredicto si Niubiz RESPONDIÓ y no hay dinero; None si no lo sabe. Un Yape anulado no
+    cuenta: hubo dinero y alguien debe confirmar la devolución.
+    """
+    if pago.get("proveedor") != "niubiz" or not niubiz.configurado:
+        return None
+    try:
+        intentos = await asyncio.to_thread(_intentos_yape, pago)
+        autorizacion = json.loads(pago.get("autorizacion") or "null")
+    except Exception as e:
+        log.info("No se pudo consultar Yape en Niubiz: %s", type(e).__name__)
+        return None
+    veredicto = pagos_niubiz.veredicto_niubiz(intentos, autorizacion, monto)
+    if veredicto["estado"] in atencion.VEREDICTOS_NO_PAGO and veredicto["estado"] != "yape_anulado":
+        return veredicto
+    return None
+
+
+def _registrar_yape_sin_boleto(booking_id: str, pago: dict, yape: dict, asientos: dict, cuando: str) -> None:
+    """El cliente pagó con Yape y el bot no se enteró: venta «cobrada sin emitir» + alerta crítica. No emite."""
+    monto = (Decimal(pago["monto_centimos"]) / 100).quantize(Decimal("0.01"))
+    sesion = _sesion_de_booking(booking_id)
+    referencia = f"{PREFIJO_NIUBIZ}{yape['pedido']}"
+    registro.registrar_evento("yape_pagado_detectado", booking_id=booking_id,
+                              detalle={"pedido": yape["pedido"], "operacion": yape["operacion"], "monto": float(monto)})
+    nueva = _registrar_cobro_sin_boleto(
+        booking_id, sesion, asientos,
+        f"Niubiz confirma un pago con {yape.get('billetera') or 'Yape'} de S/ {monto} (pedido {yape['pedido']}, op. {yape['operacion']}, "
+        f"{yape['hora']}) y el bot nunca recibió la confirmación ({cuando}). El cliente pagó y NO tiene boleto: "
+        "emitir a mano en JELAF o devolver esa operación, y avisarle.",
+        estado_venta="cobrada_sin_emitir", referencia=referencia, medio="NIUBIZ_YAPE", monto_cobrado=monto)
+    # El «ya pagué» del cliente es el mismo dinero: queda una sola alerta.
+    reclamo = _reclamo_de(booking_id)
+    if reclamo and nueva and nueva != reclamo:
+        registro.trasladar_incidencia(reclamo, nueva, f"Niubiz confirmó el pago con {yape.get('billetera') or 'Yape'} del cliente.")
+    registro.ordenar_leves_por_compra(booking_id)
+    log.warning("Yape pagado sin boleto en %s (pedido %s): queda la alerta crítica.",
+                privacidad.booking(booking_id), yape["pedido"])
+
+
+async def _revisar_yape(booking_id: str, pago: dict, cuando: str) -> bool:
+    """Consulta Yape para un cobro Niubiz abierto. True si estaba pagado (y ya quedó registrado)."""
+    if pago.get("proveedor") != "niubiz" or pago.get("estado") != "pendiente" or booking_id in _emisiones:
+        return False
+    if consultas.dinero_resuelto(booking_id):
+        return False          # una persona ya lo resolvió (caso #755): no se abre otra alerta
+    monto = (Decimal(pago["monto_centimos"]) / 100).quantize(Decimal("0.01"))
+    try:
+        yape = await asyncio.to_thread(_yape_pagado, pago, monto)
+    except Exception as e:
+        log.info("No se pudo consultar Yape en Niubiz para %s: %s", privacidad.booking(booking_id), type(e).__name__)
+        return False
+    if not yape or consultas.venta_de_booking(booking_id):
+        return False
+    w = pool_jelaf.worker_de(booking_id) if pool_jelaf else None
+    asientos = dict(w.asientos_en_venta) if w and w.es_dueno(booking_id) else {}
+    if not asientos:
+        asientos = {a: {"precio": 0} for a in json.loads(pago.get("asientos") or "[]")}
+    _registrar_yape_sin_boleto(booking_id, pago, yape, asientos, cuando)
+    # Primero la alerta, después la retención: esperar el candado antes de registrar dejaría
+    # pasar otra revisión y saldrían dos. El Yape ya está pagado, así que no hay tope por número.
+    if await _retener_asientos(w, booking_id):
+        registro.registrar_evento("asientos_retenidos", booking_id=booking_id,
+                                  detalle={"minutos": RETENCION_RECLAMO_SEGUNDOS // 60})
+    return True
+
+
 async def _soltar_inactivas() -> None:
     """Una pasada de la limpieza: suelta las ventas abandonadas y deja constancia de cada una."""
     liberados = await pool_jelaf.liberar_inactivos(CONFIG.duracion_maxima_seleccion_segundos)
@@ -264,7 +423,18 @@ async def _registrar_venta_soltada(booking_id: str, motivo: str) -> None:
       - Niubiz, o no se pudo saber        → pago_sin_confirmar (crítica): revisar el portal.
     Niubiz no tiene consulta de estado aquí (no se inventa el contrato).
     Nunca lanza: la limpieza sigue con las demás ventas.
+
+    Si la venta YA tiene su boleto emitido (el cliente terminó mientras la limpieza la soltaba)
+    no hay nada que registrar: ni incidencia ni "abandonada" encima de una compra exitosa.
     """
+    try:
+        venta = consultas.venta_de_booking(booking_id)
+    except Exception as e:
+        log.warning("[reaper] no se pudo leer la venta de %s: %s", privacidad.booking(booking_id), type(e).__name__)
+        venta = None
+    if venta and venta.get("estado") in ("emitida", "simulada"):
+        log.info("[reaper] %s ya tenía su boleto emitido: no se registra como abandonada.", privacidad.booking(booking_id))
+        return
     try:
         pago = consultas.pago_de_booking(booking_id)
     except Exception as e:
@@ -272,6 +442,10 @@ async def _registrar_venta_soltada(booking_id: str, motivo: str) -> None:
         pago = {"estado": "pendiente", "_ilegible": True}
     if pago and pago.get("estado") == "pendiente":
         await _soltada_con_cobro_abierto(booking_id, motivo, pago)
+    elif (venta and venta.get("estado") == "cobrada_sin_emitir") or consultas.critica_abierta(booking_id):
+        # B2: el caso ya tiene su alerta crítica (cobro sin boleto, reclamo…): una «compra
+        # abandonada» encima sería ruido y diría que el cliente se fue. Queda en su bitácora.
+        registro.registrar_evento("venta_soltada", booking_id=booking_id, detalle={"motivo": motivo})
     else:
         registro.registrar_incidencia("sesion_liberada", f"Se liberó la venta: {motivo}.", booking_id=booking_id)
     registro.cerrar_sesion(booking_id, "abandonada")
@@ -285,6 +459,10 @@ async def _soltada_con_cobro_abierto(booking_id: str, motivo: str, pago: dict) -
             f"Se soltó la venta ({motivo}) y no se pudo revisar si tenía un cobro abierto (falló la base). "
             "Revisar en el portal de Yupy y de Niubiz si el cliente pagó.",
             booking_id=booking_id, telefono=sesion.get("telefono"))
+        return
+    if consultas.dinero_resuelto(booking_id):
+        registro.registrar_evento("venta_soltada", booking_id=booking_id, telefono=sesion.get("telefono"),
+                                  detalle={"motivo": motivo})
         return
     proveedor = pago.get("proveedor") or "yupy"
     nombre = "Niubiz" if proveedor == "niubiz" else "Yupy"
@@ -308,14 +486,14 @@ async def _soltada_con_cobro_abierto(booking_id: str, motivo: str, pago: dict) -
             estado_venta="cobrada_sin_emitir", referencia=tx_pagada, medio=proveedor.upper(), monto_cobrado=monto,
         )
         return
+    if await _revisar_yape(booking_id, pago, f"se soltó la venta: {motivo}"):
+        return
     reclamo = _reclamo_de(booking_id)
     if reclamo:
-        # El cliente ya avisó que pagó (N60-SN): esa alerta crítica sigue abierta; no se duplica.
-        registro.registrar_incidencia(
-            "sesion_liberada",
-            f"Se liberó la venta: {motivo}. Venció la retención por el reclamo de pago #{reclamo}: "
-            "si el pago se confirma en el portal, emitir en otro asiento o devolver.",
-            booking_id=booking_id, telefono=sesion.get("telefono"), contexto=contexto)
+        # El cliente ya avisó que pagó (N60-SN): esa alerta crítica sigue abierta. B2: no se
+        # crea una «compra abandonada» del mismo caso; queda anotado en su bitácora.
+        registro.registrar_evento("venta_soltada", booking_id=booking_id, telefono=sesion.get("telefono"),
+                                  detalle={"motivo": motivo, "reclamo": reclamo})
         return
     if proveedor == "yupy" and se_sabe:
         registro.registrar_incidencia(
@@ -323,6 +501,17 @@ async def _soltada_con_cobro_abierto(booking_id: str, motivo: str, pago: dict) -
             f"Se liberó la venta: {motivo}. Tenía un cobro de Yupy abierto (pedido {pago.get('pedido')}); "
             f"Yupy confirma que no se pagó ({motivo_pago}).",
             booking_id=booking_id, telefono=sesion.get("telefono"), contexto=contexto)
+        return
+    # 19 de 21 críticas revisadas el 01/11 eran clientes que solo abrieron el formulario.
+    # Si Niubiz responde que no hay dinero, es una compra abandonada; si no responde, sigue crítica.
+    veredicto = await _niubiz_sin_pago(pago, monto) if se_sabe else None
+    if veredicto:
+        registro.registrar_incidencia(
+            "sesion_liberada",
+            f"Se liberó la venta: {motivo}. Tenía un cobro de Niubiz abierto (pedido {pago.get('pedido')}); "
+            f"Niubiz confirma que no se pagó ({veredicto['titulo']}).",
+            booking_id=booking_id, telefono=sesion.get("telefono"), contexto=contexto)
+        registro.registrar_consulta_niubiz(booking_id, veredicto["estado"], veredicto["titulo"])
         return
     registro.registrar_incidencia(
         "pago_sin_confirmar",
@@ -395,6 +584,8 @@ async def lifespan(app: FastAPI):
              else "INACTIVO (faltan NIUBIZ_MERCHANT_ID/NIUBIZ_USUARIO/NIUBIZ_PASSWORD)")
     log.info("Boletos por correo: %s.", f"activo (desde {CONFIG.correo_remitente})" if _config_correo().configurado
              else "INACTIVO (faltan SMTP_HOST/SMTP_USUARIO/SMTP_PASSWORD)")
+    log.info("Copia oculta de cada correo de boletos a: %s.",
+             ", ".join(CONFIG.correo_copia_oculta) if CONFIG.correo_copia_oculta else "nadie (apagada)")
 
     paneles_db.init_db()
     planos.recargar()
@@ -412,6 +603,11 @@ async def lifespan(app: FastAPI):
              "SIMULACIÓN" if CONFIG.simulacion else "REAL")
 
     configurar_paneles(estado_pool=_estado_pool_para_paneles)
+    # Mismo candado de emisión que las ventas de WhatsApp (regla 3) y nunca las cuentas del bot.
+    configurar_masivo(token=CONFIG.masivo_token, cuentas_bot=[u for u, _ in CONFIG.jelaf_credenciales],
+                      lock_emision=lambda: getattr(pool_jelaf, "lock_emision", None),
+                      permitir_real=not CONFIG.simulacion)
+    log.info("Emisión masiva (/masivo/): %s.", "activa" if CONFIG.masivo_token else "APAGADA (falta MASIVO_TOKEN)")
     _reaper_task = asyncio.create_task(_reaper_pool_inactivo())
 
     yield
@@ -438,7 +634,7 @@ app.add_middleware(
     allow_origins=CONFIG.cors_origenes,
     allow_credentials=False,
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type", "X-Paneles-Token"],
+    allow_headers=["Content-Type", "X-Paneles-Token", "X-Masivo-Token"],
 )
 
 
@@ -485,12 +681,26 @@ async def entrada_invalida(request: Request, exc: RequestValidationError):
 
 
 app.include_router(router_paneles)
+# Emisión masiva desde Excel (/beta/masivo/): fuera de los paneles, con su propia clave.
+app.include_router(router_masivo)
 # Lo que el panel de Administración necesita saber de la venta, sin importar
 # este módulo desde paneles/ (dependencia circular).
 configurar_admin(
     pasarelas_configuradas=lambda: {"yupy": yupy.configurado, "niubiz": niubiz.configurado},
     ciudades_jelaf=lambda: set(CIUDADES_CODIGOS),
+    compra_whatsapp_env=lambda: CONFIG.compra_whatsapp_activa,
 )
+
+
+def _yape_del_dia(dia: str) -> list[dict]:
+    """Para la ficha del panel (solo lectura). Busca `niubiz` al llamarse: los tests lo reemplazan."""
+    if not niubiz.configurado:
+        raise ErrorNiubiz("Niubiz no está configurado en este servidor.")
+    return niubiz.transacciones_yape(dia)
+
+
+configurar_incidencias(consultar_yape=_yape_del_dia,
+                       reenviar_correo=lambda booking_id, destino, quien: reenviar_correo_panel(booking_id, destino, quien))
 # Junto a este archivo, no según la carpeta desde donde se arrancó el proceso.
 _DIR_PANELES_WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "paneles_web")
 if os.path.isdir(_DIR_PANELES_WEB):
@@ -569,6 +779,7 @@ def _celular(valor: str) -> str:
 
 
 BookingId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]{8,64}$")]
+CodigoPunto = Annotated[str, StringConstraints(pattern=r"^[0-9]{1,6}$")]
 NumeroAsiento = Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^\d{1,2}$"),
                           AfterValidator(_asiento_existente)]
 _FechaTexto = Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^(\d{4}-\d{2}-\d{2}|\d{2}/\d{2}/\d{4})$")]
@@ -611,6 +822,30 @@ def _correo_ok(valor: str) -> str:
     return valor
 
 
+def _sin_dominio_bloqueado(direccion: str) -> None:
+    """Por ahora no se aceptan correos de Hotmail/Outlook (CORREO_DOMINIOS_BLOQUEADOS): 422 con el aviso."""
+    if correo.dominio_bloqueado(direccion, CONFIG.correo_dominios_bloqueados):
+        raise HTTPException(status_code=422, detail=correo.MENSAJE_DOMINIO_BLOQUEADO)
+
+
+def _verificar_correo(direccion: str) -> "validar_correo.Veredicto":
+    """Las capas de validar_correo con la configuración del servidor (bloquea: llamar con to_thread)."""
+    return validar_correo.verificar(direccion, dns=CONFIG.correo_verificar_dns,
+                                    clave_servicio=CONFIG.correo_verificador_clave)
+
+
+async def _exigir_correo_verificado(direccion: str) -> None:
+    """
+    Hosting del remitente (2026-11-16): no se manda a direcciones que no existen. Antes de aceptar un
+    correo, 422 con el motivo y, si es un error de tipeo, la dirección corregida. Fallo abierto: si no
+    se puede comprobar (DNS o servicio caídos), el correo pasa.
+    """
+    veredicto = await asyncio.to_thread(_verificar_correo, direccion)
+    if not veredicto.ok:
+        log.info("Correo rechazado al verificar (%s).", veredicto.motivo)
+        raise HTTPException(status_code=422, detail=veredicto.mensaje)
+
+
 Correo = Annotated[str, StringConstraints(strip_whitespace=True, to_lower=True, max_length=120),
                    AfterValidator(_correo_ok)]
 
@@ -620,12 +855,24 @@ class PeticionContacto(BaseModel):
     correo: Correo
 
 
+class PeticionVerificarCorreo(BaseModel):
+    # Sin la validación de forma de `Correo`: aquí un correo mal escrito no es un 422, es un aviso.
+    correo: Annotated[str, StringConstraints(strip_whitespace=True, to_lower=True, max_length=120,
+                                             pattern=r"^[^<>\x00-\x1f]*$")]
+
+
 class PeticionComprobante(BaseModel):
     booking_id: BookingId
     tipo: Literal["boleta", "factura"]
     ruc: Ruc | None = None
     razon_social: RazonSocial | None = None
     direccion: DireccionFiscal = ""
+
+
+class PeticionPuntos(BaseModel):
+    booking_id: BookingId
+    embarque: CodigoPunto | None = None
+    arribo: CodigoPunto | None = None
 
 
 class PeticionBusqueda(BaseModel):
@@ -765,6 +1012,18 @@ async def _operar(w, booking_id: str):
         yield
 
 
+async def _retener_asientos(w, booking_id: str) -> bool:
+    """Retiene los asientos para que el equipo emita a mano. False si la venta ya no está activa."""
+    if not w:
+        return False
+    try:
+        async with _operar(w, booking_id):
+            w.retencion_hasta = max(w.retencion_hasta, time.monotonic() + RETENCION_RECLAMO_SEGUNDOS)
+            return True
+    except HTTPException:
+        return False
+
+
 def _monto_de(asientos: dict) -> Decimal:
     return sum((Decimal(info["precio"]) for info in asientos.values()), Decimal("0")).quantize(Decimal("0.01"))
 
@@ -824,6 +1083,8 @@ def _registrar_venta(booking_id: str, sesion: dict, asientos: dict, *, estado: s
         for asiento, info in asientos.items()
     ]
     nro_venta = next((p["nro_boleto"] for p in pasajeros if p["nro_boleto"]), None)
+    # Sin resultado de JELAF (cobrado sin boleto) vale lo que eligió: se emite a mano ahí.
+    embarque = embarque or registro.punto_elegido(booking_id)
     return registro.registrar_venta(
         booking_id=booking_id,
         nro_boleto=nro_venta,
@@ -847,6 +1108,7 @@ def _registrar_venta(booking_id: str, sesion: dict, asientos: dict, *, estado: s
         correo=correo_comprador,
         embarque_lugar=(embarque or {}).get("lugar"),
         embarque_hora=(embarque or {}).get("hora"),
+        arribo_lugar=(embarque or {}).get("arribo"),
     )
 
 
@@ -970,15 +1232,17 @@ async def _conciliar(viaje: ViajeJelaf | None, asientos: dict) -> str:
 
 def _registrar_cobro_sin_boleto(booking_id: str, sesion: dict, asientos: dict, motivo: str,
                                 *, estado_venta: str, referencia: str | None, medio: str | None,
-                                monto_cobrado: Decimal | None = None) -> None:
+                                monto_cobrado: Decimal | None = None) -> int | None:
+    """Venta «cobrada sin emitir» (o por conciliar) + su alerta. Devuelve el número de la incidencia."""
     _registrar_venta(booking_id, sesion, asientos, estado=estado_venta,
                      medio_pago=medio, referencia_pago=referencia, monto_total=monto_cobrado)
-    registro.registrar_incidencia(
+    incidencia = registro.registrar_incidencia(
         "cobrado_sin_emitir" if estado_venta == "cobrada_sin_emitir" else "por_conciliar",
         motivo, booking_id=booking_id, telefono=sesion.get("telefono"),
         contexto={"asientos": list(asientos.keys()), "referencia_pago": referencia},
     )
     registro.marcar_pago_usado(booking_id)
+    return incidencia
 
 
 # ==========================================
@@ -1422,9 +1686,32 @@ def v2_consultar_ruc(req: PeticionConsultaRuc, request: Request):
             "direccion": str(valor.get("Direccion") or "").strip()[:200]}
 
 
+_limite_verificar_correo = Limitador(maximo=30, ventana_segundos=60)
+
+
+@app.post("/api/v2/venta/verificar-correo")
+async def v2_verificar_correo(req: PeticionVerificarCorreo, request: Request):
+    """
+    Aviso para el formulario mientras el cliente escribe su correo (frontend/verificar-correo.js).
+    Solo informa: quien decide es /venta/contacto. No toca ninguna venta ni envía nada.
+    Responde siempre 200; `valido` False trae `motivo`, `mensaje` y, si es un error de tipeo, `sugerencia`.
+    """
+    _limite_verificar_correo.exigir(ip_cliente(request))
+    if not req.correo:
+        return {"status": "success", "valido": True}          # vacío: el correo es opcional en el formulario
+    if correo.dominio_bloqueado(req.correo, CONFIG.correo_dominios_bloqueados):
+        return {"status": "success", "valido": False, "motivo": "dominio_bloqueado",
+                "mensaje": correo.MENSAJE_DOMINIO_BLOQUEADO, "sugerencia": None}
+    veredicto = await asyncio.to_thread(_verificar_correo, req.correo)
+    return {"status": "success", "valido": veredicto.ok, "motivo": veredicto.motivo or None,
+            "mensaje": veredicto.mensaje or None, "sugerencia": veredicto.sugerencia}
+
+
 @app.post("/api/v2/venta/contacto")
 async def v2_contacto_venta(req: PeticionContacto):
     """Correo adonde se mandan los boletos (obligatorio para pagar en producción)."""
+    _sin_dominio_bloqueado(req.correo)
+    await _exigir_correo_verificado(req.correo)
     w = _worker_de_booking(_pool_o_error(), req.booking_id)
     async with _operar(w, req.booking_id):
         w.correo = req.correo
@@ -1451,6 +1738,27 @@ async def v2_comprobante(req: PeticionComprobante):
             raise HTTPException(status_code=409, detail=str(e))
     registro.registrar_evento("comprobante_elegido", booking_id=req.booking_id, detalle={"tipo": req.tipo})
     return {"status": "success", "tipo": req.tipo}
+
+
+@app.post("/api/v2/venta/puntos")
+async def v2_puntos(req: PeticionV2BookingId):
+    """Dónde puede subir y bajar el cliente en este viaje (N70-SN): lo que da JELAF, sin los puntos ya pasados."""
+    w = _worker_de_booking(_pool_o_error(), req.booking_id)
+    async with _operar(w, req.booking_id):
+        return {"status": "success", **await w.puntos_disponibles()}
+
+
+@app.post("/api/v2/venta/elegir-puntos")
+async def v2_elegir_puntos(req: PeticionPuntos):
+    """Embarque y arribo de toda la compra. Queda en la bitácora: si el boleto sale a mano, ahí se ve."""
+    w = _worker_de_booking(_pool_o_error(), req.booking_id)
+    async with _operar(w, req.booking_id):
+        try:
+            elegido = await w.definir_puntos(req.embarque, req.arribo)
+        except DatosIncompletos as e:
+            raise HTTPException(status_code=409, detail=str(e))
+    registro.registrar_evento("punto_elegido", booking_id=req.booking_id, detalle=elegido)
+    return {"status": "success", **elegido}
 
 
 # ==========================================
@@ -1579,7 +1887,7 @@ async def v2_liberar_asiento(req: PeticionV2Asiento):
     pool = _pool_o_error()
     w = _worker_de_booking(pool, req.booking_id)
     async with _operar(w, req.booking_id):
-        if w.pago_pendiente_hasta > time.monotonic():
+        if w.cobro_en_curso():
             raise HTTPException(status_code=409, detail="Tu pago está en curso: ya no se pueden cambiar los asientos.")
         await w.deseleccionar_asiento(req.numero_asiento.zfill(2))
         return {"status": "success", "asientos_en_venta": list(w.asientos_en_venta.keys())}
@@ -1689,6 +1997,10 @@ async def _preparar_cobro(w, booking_id: str, vida_segundos: int) -> tuple[dict,
     el reaper no suelta la venta mientras el cobro siga vivo (N4).
     """
     async with _operar(w, booking_id):
+        previa = consultas.venta_de_booking(booking_id)
+        if previa and previa.get("estado") == "cobrada_sin_emitir":
+            # El bot ya vio su pago (N71-SN, caso #836): otro cobro sería cobrarle dos veces.
+            raise HTTPException(status_code=409, detail=MENSAJE_COBRADO_SIN_BOLETO)
         asientos = dict(w.asientos_en_venta)
         if not asientos or any(not i.get("pasajero_cargado") for i in asientos.values()):
             raise HTTPException(status_code=409, detail="Completa los datos de todos los pasajeros antes de pagar.")
@@ -1835,6 +2147,35 @@ def _volver_a_pago(resultado: str) -> RedirectResponse:
     return RedirectResponse(url=f"{_url_pantalla_pago()}?niubiz={resultado}", status_code=303)
 
 
+def _id_sesion_web(booking_id: str, pedido: str) -> str:
+    """
+    WebSessionID de Niubiz: identificador de la sesión que va DENTRO de la URL de `action`
+    (Niubiz lo pide para los medios con redirección, como Plin, porque al volver del
+    redireccionamiento hay que recuperar la sesión). Es una firma de compra + pedido con
+    ENLACE_SECRETO: no se puede inventar y /autorizar la comprueba.
+    """
+    firma = hmac.new(CONFIG.enlace_secreto, f"niubiz-ws|{booking_id}|{pedido}".encode(), "sha256")
+    return firma.hexdigest()[:32]
+
+
+def _url_logo_comercio() -> str:
+    """Logo que muestra el formulario de Niubiz: junto a pago.html, derivado de URL_FRONTEND."""
+    return urljoin(CONFIG.url_frontend, pagos_niubiz.ARCHIVO_LOGO)
+
+
+def _descripcion_pasaje(sesion: dict, cantidad: int) -> str | None:
+    """"2 pasajes Tacna → Moquegua, 25/11/2026 08:30" para la pantalla de resultado (opcional en Niubiz)."""
+    origen, destino = sesion.get("origen"), sesion.get("destino")
+    if not (origen and destino) or cantidad < 1:
+        return None
+    texto = f"{cantidad} pasaje{'s' if cantidad != 1 else ''} {origen} → {destino}"
+    if sesion.get("fecha_viaje"):
+        texto += ", " + "/".join(reversed(str(sesion["fecha_viaje"]).split("-")))
+        if sesion.get("hora_viaje"):
+            texto += f" {sesion['hora_viaje']}"
+    return texto
+
+
 @app.post("/api/v2/venta/niubiz/sesion")
 async def v2_niubiz_sesion(req: PeticionV2BookingId, request: Request):
     """
@@ -1884,8 +2225,12 @@ async def v2_niubiz_sesion(req: PeticionV2BookingId, request: Request):
         "referencia_pago": referencia,
         "monto_total": float(monto),
         "checkout_js": CONFIG.niubiz_checkout_js,
+        "merchant_logo": _url_logo_comercio(),
+        "merchant_name": pagos_niubiz.NOMBRE_COMERCIO,
         # Ruta (relativa a la API) a la que checkout.js envía el transactionToken.
-        "action": f"/api/v2/venta/niubiz/autorizar?booking_id={req.booking_id}&pedido={pedido}",
+        # Niubiz: URL completa (pago.html le antepone el dominio del API) con el id de sesión dentro.
+        "action": (f"/api/v2/venta/niubiz/autorizar?booking_id={req.booking_id}&pedido={pedido}"
+                   f"&WebSessionID={_id_sesion_web(req.booking_id, pedido)}"),
     }
 
 
@@ -1894,6 +2239,7 @@ async def v2_niubiz_autorizar(
     request: Request,
     booking_id: Annotated[str, Query(pattern=r"^[A-Za-z0-9-]{8,64}$")],
     pedido: Annotated[str, Query(pattern=r"^\d{6,12}$")],
+    WebSessionID: Annotated[str | None, Query(pattern=r"^[0-9a-f]{32}$")] = None,
 ):
     """
     Destino del formulario de checkout.js (POST x-www-form-urlencoded con
@@ -1905,6 +2251,10 @@ async def v2_niubiz_autorizar(
     # Una redirección, nunca un JSON 429: es el navegador del cliente que vuelve de pagar.
     if not _limite_niubiz.permitir(ip_cliente(request)):
         _aviso_niubiz_descartado(booking_id, pedido, "limite_peticiones", [])
+        return _volver_a_pago("error")
+    if WebSessionID is not None and not hmac.compare_digest(WebSessionID, _id_sesion_web(booking_id, pedido)):
+        # El id de sesión que dimos en `action` no coincide: no es una vuelta legítima de este pedido.
+        _aviso_niubiz_descartado(booking_id, pedido, "sesion_web_distinta", [])
         return _volver_a_pago("error")
     cuerpo = await request.body()
     if len(cuerpo) > 8192:
@@ -1921,6 +2271,12 @@ async def v2_niubiz_autorizar(
         pago = consultas.pago_de_booking(booking_id)
         if (not pago or pago.get("proveedor") != "niubiz" or pago["yupy_transaction_id"] != referencia
                 or pago["estado"] != "pendiente"):
+            if _yape_ya_registrado(booking_id, pago, referencia):
+                # N71-SN (#836/#837): es el aviso del mismo Yape que el bot ya registró como cobrado
+                # sin boleto; llega 1 a 11 s después. No es otro caso ni un pedido vencido.
+                registro.registrar_evento("niubiz_aviso_tras_yape", booking_id=booking_id,
+                                          detalle={"pedido": pedido})
+                return _volver_a_pago("recibido")
             # Pedido vencido o reemplazado por otro intento: NO se autoriza, así
             # que Niubiz no cobra nada con este token.
             _aviso_niubiz_descartado(booking_id, pedido, "pedido_no_vigente", list(formulario))
@@ -1979,12 +2335,54 @@ async def v2_niubiz_autorizar(
     return _volver_a_pago("denegado")
 
 
+@app.post("/api/v2/venta/niubiz/resultado")
+async def v2_niubiz_resultado(req: PeticionV2BookingId, request: Request):
+    """
+    Lo que Niubiz exige mostrar al cliente al volver del pago con tarjeta: pedido,
+    fecha y hora, importe, moneda y, si no se aprobó, la descripción de la
+    denegación. Solo lectura: sale de la autorización que guardó este servidor
+    (sin datos de la tarjeta). estado: aprobado | denegado | en_revision | sin_datos.
+    """
+    _limite_estado_pago.exigir(ip_cliente(request))
+    pago = consultas.pago_de_booking(req.booking_id)
+    resumen = None
+    if pago and pago.get("proveedor") == "niubiz" and pago.get("pedido"):
+        try:
+            resumen = json.loads(pago.get("autorizacion") or "null")
+        except ValueError:
+            resumen = None
+    if not isinstance(resumen, dict):
+        return {"status": "success", "estado": "sin_datos"}
+    monto = (Decimal(pago["monto_centimos"]) / 100).quantize(Decimal("0.01"))
+    datos = pagos_niubiz.resultado_para_pantalla(resumen, str(pago["pedido"]), monto)
+    if not datos["fecha_hora"]:
+        # Niubiz no mandó la fecha: la hora del servidor (Lima) en que se guardó la autorización.
+        try:
+            datos["fecha_hora"] = datetime.fromisoformat(pago["actualizado_en"]).strftime("%d/%m/%Y %H:%M:%S")
+        except (TypeError, ValueError):
+            datos["fecha_hora"] = None
+    try:
+        cantidad = len(json.loads(pago.get("asientos") or "[]"))
+    except ValueError:
+        cantidad = 0
+    datos["descripcion_pasaje"] = _descripcion_pasaje(_sesion_de_booking(req.booking_id), cantidad)
+    return {"status": "success", **datos}
+
+
 _MOTIVOS_AVISO_NIUBIZ = {
     "limite_peticiones": "se superó el límite de avisos por IP",
     "cuerpo_grande": "el formulario superó 8 KB",
     "sin_token": "el formulario no trajo transactionToken (o era demasiado largo)",
     "pedido_no_vigente": "el pedido ya no era el vigente (el cliente abrió otro intento)",
 }
+
+
+def _yape_ya_registrado(booking_id: str, pago: dict | None, referencia: str) -> bool:
+    """¿Este pedido es el del Yape que el bot ya dejó como cobrado sin boleto?"""
+    if not pago or pago.get("estado") != "usado":
+        return False
+    venta = consultas.venta_de_booking(booking_id)
+    return bool(venta and venta.get("estado") == "cobrada_sin_emitir" and venta.get("referencia_pago") == referencia)
 
 
 def _aviso_niubiz_descartado(booking_id: str, pedido: str, motivo: str, campos: list[str]) -> None:
@@ -2140,6 +2538,9 @@ async def v2_confirmar_venta(req: PeticionV2Confirmar):
                     booking_id=req.booking_id, telefono=sesion.get("telefono"),
                 )
                 registro.marcar_pago_usado(req.booking_id)
+                # El cliente pagó y tiene su boleto: el correo también sale (sin número de boleto, que
+                # el equipo busca en JELAF según la incidencia).
+                _en_segundo_plano(asyncio.to_thread(enviar_boletos_correo, req.booking_id))
                 respuesta = _respuesta_boletos([{**i, "asiento": a} for a, i in asientos.items()])
                 _recordar_emision(req.booking_id, respuesta)
                 await w.liberar_y_resetear()
@@ -2230,7 +2631,7 @@ async def v2_cancelar_venta(req: PeticionV2BookingId):
     if not w:
         return {"status": "success", "mensaje": "Ya no había ninguna venta activa para esta compra."}
     async with _operar(w, req.booking_id):
-        if w.pago_pendiente_hasta > time.monotonic():
+        if w.cobro_en_curso():
             # El dinero puede estar en camino: no se suelta la venta (N4).
             raise HTTPException(status_code=409, detail="Tu pago está en curso; no se puede cancelar ahora.")
         registro.registrar_evento("abandono", booking_id=req.booking_id)
@@ -2329,11 +2730,18 @@ async def v2_ya_pague(req: PeticionYaPague, request: Request):
     _limite_ya_pague.exigir(ip_cliente(request))
     async with _lock_reclamos:
         pago = consultas.pago_de_booking(req.booking_id)
-        if consultas.venta_de_booking(req.booking_id) or not pago or pago["estado"] != "pendiente":
-            raise HTTPException(status_code=409, detail="No encontramos un pago en curso para esta compra.")
+        venta = consultas.venta_de_booking(req.booking_id)
         mensaje = {"status": "recibido",
                    "mensaje": "Recibimos tu aviso. Verificaremos tu pago con la pasarela antes de emitir tu "
                               "boleto y te escribiremos por WhatsApp. No vuelvas a pagar."}
+        if venta and venta.get("estado") == "cobrada_sin_emitir":
+            # El bot ya vio el pago (A1) y la alerta crítica está abierta: quien pagó no recibe
+            # un «no encontramos tu pago». Su número de operación queda en la bitácora.
+            registro.registrar_evento("pago_reclamado", booking_id=req.booking_id, detalle={
+                "retenido": False, "numero_operacion": req.numero_operacion})
+            return {**mensaje, "retenido": False, "repetido": True}
+        if venta or not pago or pago["estado"] != "pendiente":
+            raise HTTPException(status_code=409, detail="No encontramos un pago en curso para esta compra.")
         if _reclamo_de(req.booking_id):
             return {**mensaje, "retenido": False, "repetido": True}
 
@@ -2346,13 +2754,8 @@ async def v2_ya_pague(req: PeticionYaPague, request: Request):
         w = pool_jelaf.worker_de(req.booking_id) if pool_jelaf else None
         retenido = False
         if w and previos < MAX_RECLAMOS_CON_RETENCION_POR_DIA:
-            try:
-                async with _operar(w, req.booking_id):
-                    w.pago_pendiente_hasta = max(w.pago_pendiente_hasta,
-                                                 time.monotonic() + RETENCION_RECLAMO_SEGUNDOS)
-                    retenido = True
-            except HTTPException:
-                w = None                  # se soltó justo ahora
+            retenido = await _retener_asientos(w, req.booking_id)
+            w = w if retenido else None   # se soltó justo ahora
 
         texto = (f"El cliente dice que ya pagó el pedido {pago['pedido']} (S/ {monto}, {nombre}) con Yape, Plin u "
                  f"otra billetera, nro. de operación {req.numero_operacion}, y la confirmación no llegó. Buscar el "
@@ -2369,6 +2772,8 @@ async def v2_ya_pague(req: PeticionYaPague, request: Request):
                       "numero_operacion": req.numero_operacion, "asientos": asientos, "retenido": retenido})
         registro.registrar_evento("pago_reclamado", booking_id=req.booking_id, telefono=telefono,
                                   detalle={"retenido": retenido})
+    # A1: el cliente dice que pagó; si fue un Yape de Niubiz, se puede saber ya.
+    _en_segundo_plano(_revisar_yape(req.booking_id, pago, "el cliente tocó «Ya pagué»"))
     return {**mensaje, "retenido": retenido}
 
 
@@ -2542,19 +2947,34 @@ def enviar_boletos_correo(booking_id: str, forzar: bool = False) -> None:
         venta = consultas.venta_de_booking(booking_id)
         if not venta or venta.get("estado") != "emitida" or not venta.get("correo"):
             return
+        if correo.dominio_bloqueado(venta["correo"], CONFIG.correo_dominios_bloqueados):
+            # Guardado antes del bloqueo (o colado): no se intenta, para no volver a dañar el
+            # buzón remitente. Lo corrige el cliente en la pantalla final: no es incidencia.
+            registro.marcar_correo(venta["id"], "fallido", correo.MENSAJE_DOMINIO_BLOQUEADO)
+            registro.registrar_evento("correo_fallido", booking_id=booking_id,
+                                      detalle={"a": privacidad.correo(venta["correo"]), "causa": "dominio_bloqueado"})
+            log.info("Boletos de %s no enviados: correo de un dominio bloqueado.", privacidad.booking(booking_id))
+            return
         adjuntos = []
         for boleto in venta["boletos"]:
             pdf, nombre = _pdf_de(venta, boleto, str(boleto.get("asiento") or "").zfill(2))
             adjuntos.append((nombre, pdf))
         cfg = _config_correo()
         mensaje = correo.armar(venta, adjuntos, destinatario=venta["correo"], remitente=cfg.remitente,
-                               nombre_remitente=cfg.nombre_remitente, url_terminos=CONFIG.url_terminos)
+                               nombre_remitente=cfg.nombre_remitente, url_terminos=CONFIG.url_terminos,
+                               copia_oculta=CONFIG.correo_copia_oculta)
         resultado = correo.enviar(mensaje, cfg)
+        # En la bitácora, la dirección enmascarada: el panel muestra la completa desde la venta.
+        a_quien = privacidad.correo(venta["correo"])
         if resultado.ok:
-            registro.marcar_correo(venta["id"], "enviado")
-            log.info("Boletos de %s enviados por correo.", privacidad.booking(booking_id))
+            registro.marcar_correo(venta["id"], "enviado", message_id=mensaje.get("Message-ID"))
+            registro.registrar_evento("correo_enviado", booking_id=booking_id, detalle={"a": a_quien})
+            log.info("Boletos de %s enviados por correo%s.", privacidad.booking(booking_id),
+                     " (con copia a la empresa)" if CONFIG.correo_copia_oculta else "")
             return
         registro.marcar_correo(venta["id"], "fallido", _motivo_para_cliente(resultado, venta["correo"]))
+        registro.registrar_evento("correo_fallido", booking_id=booking_id,
+                                  detalle={"a": a_quien, "causa": resultado.causa})
         log.warning("No se pudo mandar el correo de %s (%s): %s", privacidad.booking(booking_id),
                     resultado.causa, resultado.error)
         if resultado.causa != "destinatario":   # dirección mal escrita: la corrige el cliente
@@ -2567,6 +2987,32 @@ def enviar_boletos_correo(booking_id: str, forzar: bool = False) -> None:
             registro.marcar_correo(venta["id"], "fallido", _motivo_para_cliente(correo.Resultado(False), ""))
     finally:
         _correos_en_curso.discard(booking_id)
+
+
+def reenviar_correo_panel(booking_id: str, correo_nuevo: str | None, quien: str = "panel") -> dict:
+    """
+    Desde la ficha del panel: vuelve a mandar los boletos, a la misma dirección o a una
+    corregida. ENVÍA UN CORREO REAL (el panel pide confirmar). No gasta los reenvíos del
+    cliente. LookupError = sin boletos; ValueError = dirección inválida o envío en curso.
+    """
+    venta = consultas.venta_de_booking(booking_id)
+    if not venta or venta.get("estado") != "emitida":
+        raise LookupError("Esa compra no tiene boletos emitidos.")
+    destino = (correo_nuevo or venta.get("correo") or "").strip().lower()
+    if not correo.correo_valido(destino):
+        raise ValueError("Escribe un correo válido." if correo_nuevo or not venta.get("correo")
+                         else "El correo guardado no es válido: escribe el correcto.")
+    if correo.dominio_bloqueado(destino, CONFIG.correo_dominios_bloqueados):
+        raise ValueError(correo.MENSAJE_DOMINIO_BLOQUEADO)
+    if booking_id in _correos_en_curso:
+        raise ValueError("Los boletos se están enviando en este momento. Espera unos segundos.")
+    registro.marcar_correo(venta["id"], "pendiente", None, correo=destino)
+    registro.registrar_evento("correo_reenviado", booking_id=booking_id,
+                              detalle={"a": privacidad.correo(destino), "desde": "panel", "por": quien})
+    enviar_boletos_correo(booking_id, forzar=True)
+    v = consultas.venta_de_booking(booking_id) or {}
+    return {"estado": v.get("correo_estado"), "motivo": v.get("correo_motivo"),
+            "correo": v.get("correo"), "enviado_en": v.get("correo_enviado_en")}
 
 
 def _estado_correo(venta: dict) -> dict:
@@ -2598,6 +3044,8 @@ async def v2_correo_reenviar(req: PeticionContacto, request: Request):
     límite por IP: no sirve para mandar boletos a terceros en cantidad.
     """
     _limite_correo.exigir(ip_cliente(request))
+    _sin_dominio_bloqueado(req.correo)     # antes de gastar un reenvío
+    await _exigir_correo_verificado(req.correo)
     venta = await asyncio.to_thread(_venta_emitida, req.booking_id)
     if req.booking_id in _correos_en_curso:
         raise HTTPException(status_code=409, detail="Estamos enviando tus boletos. Espera unos segundos.")
@@ -2631,18 +3079,37 @@ def v2_contacto(c: str | None = Query(None, max_length=200)):
     return {"telefono": whatsapp.celular_nacional(whatsapp.verificar_contacto(c, CONFIG.enlace_secreto))}
 
 
+def _compra_whatsapp_activa() -> bool:
+    """
+    ¿El mensaje de bienvenida lleva el botón "COMPRAR PASAJE"? Manda lo que se fijó en
+    Administración (sin reiniciar); si el panel nunca lo tocó, COMPRA_WHATSAPP_ACTIVA del
+    .env. Si la base falla, el .env (regla 5: el panel no puede tumbar nada).
+    """
+    try:
+        ajuste = consultas.compra_whatsapp_panel()
+    except Exception as e:
+        log.warning("No se pudo leer el botón de compra del panel (queda como en el .env): %s", type(e).__name__)
+        ajuste = None
+    return CONFIG.compra_whatsapp_activa if ajuste is None else ajuste["activa"]
+
+
 def enviar_boton_compra(numero_destino: str, numero_negocio_id: str = "") -> None:
     """
-    Envía el mensaje del bot (botón de compra) desde el número de la empresa
+    Envía el mensaje del bot (botón de compra, o solo asesor humano si la compra
+    está pausada con COMPRA_WHATSAPP_ACTIVA=0) desde el número de la empresa
     que recibió el mensaje; sin ese dato, desde PHONE_NUMBER_ID.
     MANDA UN WHATSAPP REAL: los tests lo reemplazan.
     """
+    con_boton = _compra_whatsapp_activa()
     ok, error = whatsapp.enviar_boton_compra(
         numero_destino, token=CONFIG.whatsapp_token, phone_id=numero_negocio_id or CONFIG.phone_number_id,
         url_frontend=CONFIG.url_frontend, secreto_enlace=CONFIG.enlace_secreto,
+        compra_activa=con_boton,
     )
     if ok:
-        registro.registrar_enlace_enviado(numero_destino)
+        # Con la compra pausada no se mandó enlace: no cuenta en el embudo.
+        if con_boton:
+            registro.registrar_enlace_enviado(numero_destino)
     else:
         # No contó como la respuesta del día: el próximo mensaje lo vuelve a intentar.
         registro.liberar_respuesta_del_dia(numero_destino)
